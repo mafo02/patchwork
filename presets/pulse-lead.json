@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "name": "pulse-lead",
+  "waveform": "pulse",
+  "oscillator_mode": "polyblep",
+  "pulse_width": 0.23,
+  "tuning_semitones": 0,
+  "fine_cents": 0.0,
+  "attack": 0.005,
+  "decay": 0.12,
+  "sustain": 0.5,
+  "release": 0.18,
+  "gain": 0.14
+}

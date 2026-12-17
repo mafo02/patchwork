@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "name": "soft-sine",
+  "waveform": "sine",
+  "oscillator_mode": "naive",
+  "pulse_width": 0.5,
+  "tuning_semitones": 0,
+  "fine_cents": 0.0,
+  "attack": 0.08,
+  "decay": 0.3,
+  "sustain": 0.55,
+  "release": 0.4,
+  "gain": 0.12
+}

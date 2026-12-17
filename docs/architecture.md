@@ -1,6 +1,6 @@
 # Architecture
 
-Status: initial direction, not a commitment to implement all components now.
+Status: M1 implementation. The keyboard lab, fixed voice engine, sample-time gates, observations and presets are present; sequencing and graph execution remain future work.
 
 ## Boundaries
 
@@ -18,8 +18,8 @@ Preallocate render buffers and state. No allocation, blocking locks, I/O or logg
 
 ## Technology
 
-M0 pins Zig 0.17.1 and miniaudio 0.11.26 (commit `877ea4a7c2601c7b0f2a44e83dfac42e6470fea6`). The M0 keyboard lab uses a small POSIX terminal loop; a full terminal library is not needed for this milestone. Primary development platform macOS arm64; portability is desirable but not an M0 acceptance gate. Prefer standard library persistence, initially human-readable JSON when needed.
+Zig 0.17.1 and miniaudio 0.11.26 (commit `877ea4a7c2601c7b0f2a44e83dfac42e6470fea6`) are pinned and checked by the Makefile. Zig owns synthesis, voice state, FFT and preset validation/serialization; miniaudio owns device integration. The M1 UI uses a small POSIX termios/poll layer. libvaxis was checked against the pinned Zig release and is compatible, but was not added: M1 needs only raw key input, screen control and ANSI drawing, so a dependency would add infrastructure without replacing meaningful application work. See the [upstream compatibility notes](https://github.com/rockorager/libvaxis). Primary development platform is macOS ARM64.
 
 ## Roadmap (provisional)
 
-M0 audio feasibility and basic interactive synthesis; M1 synthesis laboratory; M2 modular graph and persistence; M3 polyphony and compound instruments; M4 tracker; M5 arrangement and mixer; M6 internal sequencers and generative composition; M7 cross-track interactions. Later milestones require separate specifications.
+M0 audio feasibility; M1 synthesis laboratory; M2 modular graph and persistence; M3 compound instruments; M4 tracker; M5 arrangement and mixer; M6 internal sequencers and generative composition; M7 cross-track interactions. Later milestones require separate specifications.

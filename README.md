@@ -16,7 +16,7 @@ Own the musical engine and DSP in Zig. Borrow audio device and terminal infrastr
 
 ## Status
 
-M0 implementation: the Zig DSP, offline tools and explicit CoreAudio path are implemented on `milestone/m0`. This environment has no CoreAudio backend or audio devices exposed, so the required physical-device stress run remains unverified. See the [M0 validation record](docs/dsp/README.md).
+M1 implements a 32-voice keyboard synthesizer, a live DSP observation lab, and versioned JSON presets. Physical CoreAudio acceptance remains pending because this Mac environment exposes no audio device. See the [M1 DSP and validation record](docs/dsp/README.md).
 
 Build prerequisites and commands are documented below. Zig 0.17.1 and miniaudio 0.11.26 are pinned for this milestone.
 
@@ -28,11 +28,11 @@ make bench
 make run
 ```
 
-The live lab starts at a conservative gain target of 0.045 (maximum 0.15). Start with low system volume. Use `make stress` for a 10-minute 32-voice live session and edit parameters while it runs.
+Launch `make run` for the live lab. Start with low system volume. Use `make stress` for the ten-minute deterministic 32-voice workload when a physical CoreAudio device is available. `make spectral` prints the reproducible naive/PolyBLEP comparison.
 
 - [Architecture](docs/architecture.md)
 - [Agent guidelines](AGENTS.md)
-- [M0 specification](docs/milestones/M0.md)
+- [M1 specification](docs/milestones/M1.md)
 - [DSP notebook](docs/dsp/README.md)
 
 License: to be decided by the maintainer. Public visibility does not itself grant reuse rights.

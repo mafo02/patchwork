@@ -16,7 +16,19 @@ Own the musical engine and DSP in Zig. Borrow audio device and terminal infrastr
 
 ## Status
 
-Design baseline. M0: Make the machine sing.
+M0 implementation: the Zig DSP, offline tools and explicit CoreAudio path are implemented on `milestone/m0`. This environment has no CoreAudio backend or audio devices exposed, so the required physical-device stress run remains unverified. See the [M0 validation record](docs/dsp/README.md).
+
+Build prerequisites and commands are documented below. Zig 0.17.1 and miniaudio 0.11.26 are pinned for this milestone.
+
+```sh
+make build
+make test
+make offline
+make bench
+make run
+```
+
+The live lab starts at a conservative gain target of 0.045 (maximum 0.15). Start with low system volume. Use `make stress` for a 10-minute 32-voice live session and edit parameters while it runs.
 
 - [Architecture](docs/architecture.md)
 - [Agent guidelines](AGENTS.md)

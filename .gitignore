@@ -1,4 +1,7 @@
+/build/
 .zig-cache/
 zig-out/
 zig-pkg/
 *.o
+/patchwork-tone.wav
+.DS_Store

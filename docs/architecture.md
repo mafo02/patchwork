@@ -18,7 +18,7 @@ Preallocate render buffers and state. No allocation, blocking locks, I/O or logg
 
 ## Technology
 
-Zig (exact version to be pinned during M0); miniaudio C backend; terminal library to be selected after compatibility check (libvaxis is a candidate). Primary development platform macOS arm64; portability is desirable but not an M0 acceptance gate. Prefer standard library persistence, initially human-readable JSON when needed.
+M0 pins Zig 0.17.1 and miniaudio 0.11.26 (commit `877ea4a7c2601c7b0f2a44e83dfac42e6470fea6`). The M0 keyboard lab uses a small POSIX terminal loop; a full terminal library is not needed for this milestone. Primary development platform macOS arm64; portability is desirable but not an M0 acceptance gate. Prefer standard library persistence, initially human-readable JSON when needed.
 
 ## Roadmap (provisional)
 

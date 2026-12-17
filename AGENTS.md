@@ -10,4 +10,18 @@
 
 ## Git workflow
 
-Start from current main with a clean working tree. Create a dedicated branch and worktree for each milestone, e.g. `git worktree add -b milestone/m0 ../patchwork-m0 main`. Work only there. Do not edit another active worktree, force push, or rewrite shared history. Commit coherent changes and report tests, measurements and limitations. Merge only after maintainer review or explicit instruction; resolve conflicts deliberately. Do not automatically delete worktrees containing uncommitted changes.
+During the early prototype phase, develop directly on the local main branch.
+
+- Work incrementally and keep changes focused.
+- Preserve existing uncommitted user changes.
+- Run relevant tests before committing coherent changes.
+- Do not create branches or worktrees unless explicitly requested.
+- Do not push to the remote repository unless explicitly requested.
+- Avoid destructive Git operations and rewriting shared history.
+- Report tests, measurements and outstanding acceptance criteria.
+
+Prefer a simple workflow over procedural overhead. Introduce isolation when justified by actual development needs.
+
+## Execution environment
+
+Use local macOS ARM64 execution for audio development and physical-device acceptance tests. Verify the execution environment and pinned Zig toolchain before implementation. Remote environments may be used for compilation, deterministic offline tests and CI, but must not substitute for physical audio validation. Report unavailable hardware measurements explicitly.

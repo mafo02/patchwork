@@ -2,37 +2,96 @@
 
 **Compose notes. Compose sounds. Compose behaviours.**
 
-Patchwork is a terminal-native music tracker and modular synthesis engine written in Zig. It is equally an exercise in DSP and a creative instrument, inspired by the immediacy of programming the C64 SID and the familiar vertical workflow of ProTracker and OctaMed, without attempting to emulate either.
+Patchwork is a native musical engine and future terminal-based tracker written in Rust.
+
+It is equally an exercise in DSP and a creative instrument, inspired by the immediacy of programming the C64 SID, the vertical composition workflow of ProTracker and OctaMed, and the expressive possibilities of modular synthesis.
 
 ## Vision
 
-The tracker is the primary composition interface. Instruments may be simple oscillators or reusable musical systems containing synthesis, effects, sequencers and other instruments. Explicit notes, generative behaviours and interactions between tracks can coexist. Complexity is available, never mandatory.
+The tracker will be the primary composition interface.
 
-The intended workflow is keyboard-first, local-first and restrained. Compose in patterns, perform through macros, and construct instruments in a patch editor. Eventually capture generated events into editable patterns.
+Instruments may be simple oscillators or reusable musical systems containing synthesis, effects, sequencers and other instruments.
 
-## Engineering
+Explicit notes, generative behaviours and interactions between tracks can coexist.
 
-Own the musical engine and DSP in Zig. Borrow audio device and terminal infrastructure. Prefer explainable mathematics, bounded execution, explicit memory management and small independently playable milestones. No external synthesis runtime, cloud services, plugin hosting or legacy format compatibility initially.
+Complexity is available, never mandatory.
+
+## Development philosophy
+
+**Core first. Interface second.**
+
+Develop the musical engine independently of its eventual user interface.
+
+Every musical capability must be accessible programmatically without requiring a terminal or physical audio device.
+
+Use a lightweight CLI for experimentation, auditioning, offline rendering and validation.
+
+Build what makes Patchwork unique. Borrow established infrastructure.
+
+- Own synthesis, modulation, sequencing and musical behaviour.
+- Reuse established libraries for device integration, serialization and spectral analysis.
+- Prioritize development velocity, musical quality and predictable execution.
+- Prefer readable implementations and explainable DSP mathematics.
+- Avoid speculative abstractions.
+- Deliver small, audible milestones.
+
+## Technology
+
+| Responsibility | Technology |
+|---|---|
+| Language | Rust, stable |
+| Build and dependencies | Cargo |
+| Command-line interface | Clap |
+| Audio device integration | CPAL |
+| Musical engine and DSP | Native Rust |
+| Spectral analysis | RustFFT |
+| WAV export | Hound |
+| Serialization | Serde |
+| Nonblocking queues | rtrb |
+| Future terminal UI | Ratatui and Crossterm |
+
+The primary development platform is macOS ARM64.
+
+## Development loop
+
+1. Define a sound or musical behaviour.
+2. Audition it through the CLI.
+3. Render it offline.
+4. Inspect and measure the result.
+5. Refine it.
+
+Each musical milestone should include reproducible demonstrations alongside automated tests and performance measurements.
 
 ## Status
 
-M1 implements a 32-voice keyboard synthesizer, a live DSP observation lab, and versioned JSON presets. Physical CoreAudio acceptance remains pending because this Mac environment exposes no audio device. See the [M1 DSP and validation record](docs/dsp/README.md).
+The original Zig implementation completed M0 and M1 and is preserved under the Git tag `zig-m1`.
 
-Build prerequisites and commands are documented below. Zig 0.17.1 and miniaudio 0.11.26 are pinned for this milestone.
+The active milestone is M1.R, establishing the Rust musical engine foundation.
 
-```sh
-make build
-make test
-make offline
-make bench
-make run
-```
+The original specifications and DSP notebook remain historical engineering records.
 
-Launch `make run` for the live lab. Start with low system volume. Use `make stress` for the ten-minute deterministic 32-voice workload when a physical CoreAudio device is available. `make spectral` prints the reproducible naive/PolyBLEP comparison.
+## Roadmap
+
+| Milestone | Objective |
+|---|---|
+| M0 | Native audio feasibility, Zig |
+| M1 | Interactive synthesis laboratory, Zig |
+| M1.R | Rust engine foundation |
+| M2 | Modular synthesis and musical character |
+| M3 | Compound instruments and musical systems |
+| M4 | Terminal workspace |
+| M5 | Tracker and pattern sequencing |
+| M6 | Song arrangement, mixer and routing |
+| M7 | Generative composition and cross-track interactions |
+
+The roadmap is provisional. Each milestone receives a separate implementation specification.
+
+## Documentation
 
 - [Architecture](docs/architecture.md)
 - [Agent guidelines](AGENTS.md)
-- [M1 specification](docs/milestones/M1.md)
-- [DSP notebook](docs/dsp/README.md)
+- [Active milestone](docs/milestones/M1.R.md)
+- [Original M1 specification](docs/milestones/M1.md)
+- [Historical DSP notebook](docs/dsp/README.md)
 
 License: to be decided by the maintainer. Public visibility does not itself grant reuse rights.

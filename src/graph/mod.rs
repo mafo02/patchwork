@@ -1,5 +1,8 @@
 //! Typed instrument graph definitions, validation and deterministic compilation.
-use crate::{OscMode, Wave};
+use crate::{
+    OscMode, Wave,
+    dsp::modulation::{ControlCurveKind, LfoPolarity, LfoWaveform, PhasePolicy},
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const MAX_MODULES: usize = 64;
@@ -20,6 +23,7 @@ pub enum ControlUnit {
     Semitones,
     Cents,
     Quality,
+    Bipolar,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FilterMode {
@@ -77,6 +81,37 @@ pub enum ModuleKind {
     ControlMixer {
         gains: Vec<f32>,
         unit: ControlUnit,
+    },
+    Lfo {
+        rate_hz: f32,
+        waveform: LfoWaveform,
+        polarity: LfoPolarity,
+        phase_policy: PhasePolicy,
+        seed: u64,
+    },
+    RandomControl {
+        seed: u64,
+        unit: ControlUnit,
+    },
+    SampleHold {
+        rate_hz: f32,
+        unit: ControlUnit,
+    },
+    ControlMultiply {
+        left_unit: ControlUnit,
+        right_unit: ControlUnit,
+        output_unit: ControlUnit,
+    },
+    ControlCurve {
+        kind: ControlCurveKind,
+        input_unit: ControlUnit,
+        output_unit: ControlUnit,
+        minimum: f32,
+        maximum: f32,
+        exponent: f32,
+    },
+    PitchRatio {
+        input_unit: ControlUnit,
     },
     Output,
 }
@@ -306,6 +341,99 @@ fn ports(kind: &ModuleKind) -> Vec<Port> {
             });
             p
         }
+        ModuleKind::Lfo { polarity, .. } => vec![
+            Port {
+                name: "frequency",
+                direction: Input,
+                signal: Control(Hertz),
+                required: false,
+            },
+            Port {
+                name: "signal",
+                direction: Output,
+                signal: Control(match polarity {
+                    LfoPolarity::Bipolar => Bipolar,
+                    LfoPolarity::Unipolar => Normalized,
+                }),
+                required: false,
+            },
+        ],
+        ModuleKind::RandomControl { unit, .. } => vec![Port {
+            name: "signal",
+            direction: Output,
+            signal: Control(*unit),
+            required: false,
+        }],
+        ModuleKind::SampleHold { unit, .. } => vec![
+            Port {
+                name: "signal",
+                direction: Input,
+                signal: Control(*unit),
+                required: true,
+            },
+            Port {
+                name: "output",
+                direction: Output,
+                signal: Control(*unit),
+                required: false,
+            },
+        ],
+        ModuleKind::ControlMultiply {
+            left_unit,
+            right_unit,
+            output_unit,
+        } => vec![
+            Port {
+                name: "in0",
+                direction: Input,
+                signal: Control(*left_unit),
+                required: true,
+            },
+            Port {
+                name: "in1",
+                direction: Input,
+                signal: Control(*right_unit),
+                required: true,
+            },
+            Port {
+                name: "output",
+                direction: Output,
+                signal: Control(*output_unit),
+                required: false,
+            },
+        ],
+        ModuleKind::ControlCurve {
+            input_unit,
+            output_unit,
+            ..
+        } => vec![
+            Port {
+                name: "signal",
+                direction: Input,
+                signal: Control(*input_unit),
+                required: true,
+            },
+            Port {
+                name: "output",
+                direction: Output,
+                signal: Control(*output_unit),
+                required: false,
+            },
+        ],
+        ModuleKind::PitchRatio { input_unit } => vec![
+            Port {
+                name: "signal",
+                direction: Input,
+                signal: Control(*input_unit),
+                required: true,
+            },
+            Port {
+                name: "output",
+                direction: Output,
+                signal: Control(Unitless),
+                required: false,
+            },
+        ],
         ModuleKind::Output => vec![Port {
             name: "signal",
             direction: Input,
@@ -659,12 +787,63 @@ fn validate_kind(k: &ModuleKind, id: &str) -> Result<(), CompileError> {
                     .iter()
                     .any(|gain| !gain.is_finite() || gain.abs() > 4.0)
         }
+        ModuleKind::Lfo { rate_hz, .. } | ModuleKind::SampleHold { rate_hz, .. } => {
+            !rate_hz.is_finite() || !(0.01..=100.0).contains(rate_hz)
+        }
+        ModuleKind::RandomControl { unit, .. } => !matches!(
+            unit,
+            ControlUnit::Bipolar | ControlUnit::Normalized | ControlUnit::Unitless
+        ),
+        ModuleKind::ControlMultiply {
+            left_unit,
+            right_unit,
+            output_unit,
+        } => product_unit(*left_unit, *right_unit) != Some(*output_unit),
+        ModuleKind::ControlCurve {
+            kind,
+            input_unit,
+            minimum,
+            maximum,
+            exponent,
+            ..
+        } => {
+            *input_unit != ControlUnit::Normalized
+                || !minimum.is_finite()
+                || !maximum.is_finite()
+                || minimum >= maximum
+                || !exponent.is_finite()
+                || !(0.05..=20.0).contains(exponent)
+                || (*kind == ControlCurveKind::Exponential && *minimum <= 0.0)
+        }
+        ModuleKind::PitchRatio { input_unit } => {
+            !matches!(input_unit, ControlUnit::Cents | ControlUnit::Semitones)
+        }
         _ => false,
     };
     if bad {
         Err(CompileError::InvalidParameter(id.to_owned()))
     } else {
         Ok(())
+    }
+}
+
+fn product_unit(left: ControlUnit, right: ControlUnit) -> Option<ControlUnit> {
+    use ControlUnit::*;
+    match (left, right) {
+        (Unitless, unit) | (unit, Unitless) => Some(unit),
+        (Normalized, Normalized) => Some(Normalized),
+        (Bipolar, Normalized) | (Normalized, Bipolar) | (Bipolar, Bipolar) => Some(Bipolar),
+        (Cents, Normalized) | (Normalized, Cents) | (Cents, Bipolar) | (Bipolar, Cents) => {
+            Some(Cents)
+        }
+        (Semitones, Normalized)
+        | (Normalized, Semitones)
+        | (Semitones, Bipolar)
+        | (Bipolar, Semitones) => Some(Semitones),
+        (Hertz, Normalized) | (Normalized, Hertz) | (Hertz, Bipolar) | (Bipolar, Hertz) => {
+            Some(Hertz)
+        }
+        _ => None,
     }
 }
 
@@ -1204,6 +1383,465 @@ pub fn reference_instruments(preset: &crate::Preset) -> Vec<(&'static str, Graph
         lifecycle_envelope: "amp-env".into(),
         instrument_gain: 0.40,
     };
+    let velvet_circuit_ii = modulation_graph(
+        vec![
+            module("note", ModuleKind::NoteInput),
+            module(
+                "vibrato",
+                lfo(
+                    0.17,
+                    LfoWaveform::Sine,
+                    LfoPolarity::Bipolar,
+                    PhasePolicy::Randomized,
+                    0x5643_4932,
+                ),
+            ),
+            module(
+                "vibrato-depth",
+                scale(3.2, 0.0, ControlUnit::Bipolar, ControlUnit::Cents),
+            ),
+            module(
+                "drift",
+                lfo(
+                    0.071,
+                    LfoWaveform::Triangle,
+                    LfoPolarity::Bipolar,
+                    PhasePolicy::Randomized,
+                    0x4452_4946,
+                ),
+            ),
+            module(
+                "drift-depth",
+                scale(0.9, 0.0, ControlUnit::Bipolar, ControlUnit::Cents),
+            ),
+            module(
+                "pitch-zero",
+                ModuleKind::Constant {
+                    value: 0.0,
+                    unit: ControlUnit::Cents,
+                },
+            ),
+            module(
+                "pitch-sum",
+                ModuleKind::ControlMixer {
+                    gains: vec![1.0, 1.0, 1.0],
+                    unit: ControlUnit::Cents,
+                },
+            ),
+            module(
+                "pitch-ratio",
+                ModuleKind::PitchRatio {
+                    input_unit: ControlUnit::Cents,
+                },
+            ),
+            module(
+                "modulated-pitch",
+                product(
+                    ControlUnit::Hertz,
+                    ControlUnit::Unitless,
+                    ControlUnit::Hertz,
+                ),
+            ),
+            module(
+                "pulse-lfo",
+                lfo(
+                    0.13,
+                    LfoWaveform::Sine,
+                    LfoPolarity::Unipolar,
+                    PhasePolicy::PerVoiceContinuous,
+                    11,
+                ),
+            ),
+            module(
+                "pulse-width",
+                scale(0.42, 0.29, ControlUnit::Normalized, ControlUnit::Normalized),
+            ),
+            module("a", oscillator(Wave::Saw, 0.0)),
+            module("b", oscillator(Wave::Pulse, 6.0)),
+            module(
+                "mix",
+                ModuleKind::Mixer {
+                    gains: vec![0.5, 0.5],
+                },
+            ),
+            module("filter-env", adsr(3.5, 3.0, 0.48, 4.0)),
+            module(
+                "filter-env-map",
+                curve(
+                    ControlCurveKind::Exponential,
+                    ControlUnit::Hertz,
+                    450.0,
+                    3400.0,
+                ),
+            ),
+            module(
+                "filter-lfo",
+                lfo(
+                    0.11,
+                    LfoWaveform::Triangle,
+                    LfoPolarity::Unipolar,
+                    PhasePolicy::Randomized,
+                    0x4649_4c54,
+                ),
+            ),
+            module(
+                "filter-lfo-map",
+                curve(
+                    ControlCurveKind::Exponential,
+                    ControlUnit::Hertz,
+                    250.0,
+                    5000.0,
+                ),
+            ),
+            module(
+                "cutoff-zero",
+                ModuleKind::Constant {
+                    value: 0.0,
+                    unit: ControlUnit::Hertz,
+                },
+            ),
+            module(
+                "cutoff",
+                ModuleKind::ControlMixer {
+                    gains: vec![0.58, 0.42, 1.0],
+                    unit: ControlUnit::Hertz,
+                },
+            ),
+            module("filter", filter(FilterMode::LowPass, 1200.0, 0.8)),
+            module("amp-env", adsr(0.8, 1.1, 0.72, 1.8)),
+            module("amp", ModuleKind::Amplifier { fixed_gain: 1.0 }),
+            module("out", ModuleKind::Output),
+        ],
+        vec![
+            edge("vibrato", "signal", "vibrato-depth", "signal"),
+            edge("drift", "signal", "drift-depth", "signal"),
+            edge("vibrato-depth", "output", "pitch-sum", "in0"),
+            edge("drift-depth", "output", "pitch-sum", "in1"),
+            edge("pitch-zero", "value", "pitch-sum", "in2"),
+            edge("pitch-sum", "output", "pitch-ratio", "signal"),
+            edge("note", "frequency", "modulated-pitch", "in0"),
+            edge("pitch-ratio", "output", "modulated-pitch", "in1"),
+            edge("modulated-pitch", "output", "a", "frequency"),
+            edge("modulated-pitch", "output", "b", "frequency"),
+            edge("pulse-lfo", "signal", "pulse-width", "signal"),
+            edge("pulse-width", "output", "b", "pulse_width"),
+            edge("a", "signal", "mix", "in0"),
+            edge("b", "signal", "mix", "in1"),
+            edge("mix", "signal", "filter", "signal"),
+            edge("note", "events", "filter-env", "events"),
+            edge("filter-env", "envelope", "filter-env-map", "signal"),
+            edge("filter-lfo", "signal", "filter-lfo-map", "signal"),
+            edge("filter-env-map", "output", "cutoff", "in0"),
+            edge("filter-lfo-map", "output", "cutoff", "in1"),
+            edge("cutoff-zero", "value", "cutoff", "in2"),
+            edge("cutoff", "output", "filter", "cutoff"),
+            edge("note", "events", "amp-env", "events"),
+            edge("filter", "output", "amp", "signal"),
+            edge("amp-env", "envelope", "amp", "gain"),
+            edge("amp", "output", "out", "signal"),
+        ],
+        0.21,
+    );
+
+    let sid_ghost = modulation_graph(
+        vec![
+            module("note", ModuleKind::NoteInput),
+            module(
+                "vibrato",
+                lfo(
+                    5.2,
+                    LfoWaveform::Sine,
+                    LfoPolarity::Bipolar,
+                    PhasePolicy::Retrigger,
+                    5,
+                ),
+            ),
+            module("vibrato-env", adsr(0.42, 0.25, 1.0, 0.12)),
+            module(
+                "delayed-vibrato",
+                product(
+                    ControlUnit::Bipolar,
+                    ControlUnit::Normalized,
+                    ControlUnit::Bipolar,
+                ),
+            ),
+            module(
+                "vibrato-depth",
+                scale(14.0, 0.0, ControlUnit::Bipolar, ControlUnit::Cents),
+            ),
+            module(
+                "pitch-ratio",
+                ModuleKind::PitchRatio {
+                    input_unit: ControlUnit::Cents,
+                },
+            ),
+            module(
+                "modulated-pitch",
+                product(
+                    ControlUnit::Hertz,
+                    ControlUnit::Unitless,
+                    ControlUnit::Hertz,
+                ),
+            ),
+            module(
+                "pwm",
+                lfo(
+                    0.37,
+                    LfoWaveform::Triangle,
+                    LfoPolarity::Bipolar,
+                    PhasePolicy::Retrigger,
+                    37,
+                ),
+            ),
+            module(
+                "pulse-width",
+                scale(0.21, 0.50, ControlUnit::Bipolar, ControlUnit::Normalized),
+            ),
+            module("osc", oscillator(Wave::Pulse, 0.0)),
+            module("filter", filter(FilterMode::LowPass, 6200.0, 0.85)),
+            module("amp-env", adsr(0.004, 0.09, 0.72, 0.16)),
+            module("amp", ModuleKind::Amplifier { fixed_gain: 1.0 }),
+            module("out", ModuleKind::Output),
+        ],
+        vec![
+            edge("note", "events", "vibrato-env", "events"),
+            edge("vibrato", "signal", "delayed-vibrato", "in0"),
+            edge("vibrato-env", "envelope", "delayed-vibrato", "in1"),
+            edge("delayed-vibrato", "output", "vibrato-depth", "signal"),
+            edge("vibrato-depth", "output", "pitch-ratio", "signal"),
+            edge("note", "frequency", "modulated-pitch", "in0"),
+            edge("pitch-ratio", "output", "modulated-pitch", "in1"),
+            edge("modulated-pitch", "output", "osc", "frequency"),
+            edge("pwm", "signal", "pulse-width", "signal"),
+            edge("pulse-width", "output", "osc", "pulse_width"),
+            edge("osc", "signal", "filter", "signal"),
+            edge("note", "events", "amp-env", "events"),
+            edge("filter", "output", "amp", "signal"),
+            edge("amp-env", "envelope", "amp", "gain"),
+            edge("amp", "output", "out", "signal"),
+        ],
+        0.30,
+    );
+
+    let glass_tide = modulation_graph(
+        vec![
+            module("note", ModuleKind::NoteInput),
+            module("triangle", oscillator(Wave::Triangle, 0.0)),
+            module("pulse", oscillator(Wave::Pulse, 3.0)),
+            module(
+                "mix",
+                ModuleKind::Mixer {
+                    gains: vec![0.68, 0.24],
+                },
+            ),
+            module(
+                "filter-lfo",
+                lfo(
+                    0.075,
+                    LfoWaveform::Sine,
+                    LfoPolarity::Unipolar,
+                    PhasePolicy::Randomized,
+                    0x5449_4445,
+                ),
+            ),
+            module(
+                "cutoff",
+                curve(
+                    ControlCurveKind::Exponential,
+                    ControlUnit::Hertz,
+                    300.0,
+                    7600.0,
+                ),
+            ),
+            module("filter", filter(FilterMode::LowPass, 1700.0, 0.72)),
+            module("amp-env", adsr(2.2, 1.2, 0.74, 2.6)),
+            module(
+                "amp-lfo",
+                lfo(
+                    0.16,
+                    LfoWaveform::Triangle,
+                    LfoPolarity::Unipolar,
+                    PhasePolicy::PerVoiceContinuous,
+                    0x414d_504c,
+                ),
+            ),
+            module(
+                "amp-depth",
+                scale(0.62, 0.36, ControlUnit::Normalized, ControlUnit::Normalized),
+            ),
+            module(
+                "amp-product",
+                product(
+                    ControlUnit::Normalized,
+                    ControlUnit::Normalized,
+                    ControlUnit::Normalized,
+                ),
+            ),
+            module("amp", ModuleKind::Amplifier { fixed_gain: 1.0 }),
+            module("out", ModuleKind::Output),
+        ],
+        vec![
+            edge("note", "frequency", "triangle", "frequency"),
+            edge("note", "frequency", "pulse", "frequency"),
+            edge("triangle", "signal", "mix", "in0"),
+            edge("pulse", "signal", "mix", "in1"),
+            edge("mix", "signal", "filter", "signal"),
+            edge("filter-lfo", "signal", "cutoff", "signal"),
+            edge("cutoff", "output", "filter", "cutoff"),
+            edge("filter", "output", "amp", "signal"),
+            edge("note", "events", "amp-env", "events"),
+            edge("amp-lfo", "signal", "amp-depth", "signal"),
+            edge("amp-env", "envelope", "amp-product", "in0"),
+            edge("amp-depth", "output", "amp-product", "in1"),
+            edge("amp-product", "output", "amp", "gain"),
+            edge("amp", "output", "out", "signal"),
+        ],
+        0.34,
+    );
+
+    let signal_drift = modulation_graph(
+        vec![
+            module("note", ModuleKind::NoteInput),
+            module(
+                "random-cutoff",
+                ModuleKind::RandomControl {
+                    seed: 0x5349_474e_414c,
+                    unit: ControlUnit::Bipolar,
+                },
+            ),
+            module(
+                "cutoff-steps",
+                ModuleKind::SampleHold {
+                    rate_hz: 3.7,
+                    unit: ControlUnit::Bipolar,
+                },
+            ),
+            module(
+                "cutoff-map",
+                scale(1100.0, 1850.0, ControlUnit::Bipolar, ControlUnit::Hertz),
+            ),
+            module(
+                "random-pitch",
+                ModuleKind::RandomControl {
+                    seed: 0x4452_4946_5450,
+                    unit: ControlUnit::Bipolar,
+                },
+            ),
+            module(
+                "pitch-steps",
+                ModuleKind::SampleHold {
+                    rate_hz: 1.3,
+                    unit: ControlUnit::Bipolar,
+                },
+            ),
+            module(
+                "pitch-depth",
+                scale(22.0, 0.0, ControlUnit::Bipolar, ControlUnit::Cents),
+            ),
+            module(
+                "pitch-ratio",
+                ModuleKind::PitchRatio {
+                    input_unit: ControlUnit::Cents,
+                },
+            ),
+            module(
+                "modulated-pitch",
+                product(
+                    ControlUnit::Hertz,
+                    ControlUnit::Unitless,
+                    ControlUnit::Hertz,
+                ),
+            ),
+            module("osc", oscillator(Wave::Saw, 0.0)),
+            module("filter", filter(FilterMode::LowPass, 1500.0, 1.1)),
+            module("amp-env", adsr(0.015, 0.2, 0.62, 0.4)),
+            module("amp", ModuleKind::Amplifier { fixed_gain: 1.0 }),
+            module("out", ModuleKind::Output),
+        ],
+        vec![
+            edge("random-cutoff", "signal", "cutoff-steps", "signal"),
+            edge("cutoff-steps", "output", "cutoff-map", "signal"),
+            edge("random-pitch", "signal", "pitch-steps", "signal"),
+            edge("pitch-steps", "output", "pitch-depth", "signal"),
+            edge("pitch-depth", "output", "pitch-ratio", "signal"),
+            edge("note", "frequency", "modulated-pitch", "in0"),
+            edge("pitch-ratio", "output", "modulated-pitch", "in1"),
+            edge("modulated-pitch", "output", "osc", "frequency"),
+            edge("osc", "signal", "filter", "signal"),
+            edge("cutoff-map", "output", "filter", "cutoff"),
+            edge("note", "events", "amp-env", "events"),
+            edge("filter", "output", "amp", "signal"),
+            edge("amp-env", "envelope", "amp", "gain"),
+            edge("amp", "output", "out", "signal"),
+        ],
+        0.27,
+    );
+
+    let tremor = modulation_graph(
+        vec![
+            module("note", ModuleKind::NoteInput),
+            module("osc", oscillator(Wave::Pulse, 0.0)),
+            module(
+                "filter-lfo",
+                lfo(
+                    2.4,
+                    LfoWaveform::Triangle,
+                    LfoPolarity::Unipolar,
+                    PhasePolicy::Retrigger,
+                    0x5452_454d,
+                ),
+            ),
+            module(
+                "cutoff",
+                curve(
+                    ControlCurveKind::Exponential,
+                    ControlUnit::Hertz,
+                    320.0,
+                    4200.0,
+                ),
+            ),
+            module("filter", filter(FilterMode::LowPass, 1400.0, 1.0)),
+            module("amp-env", adsr(0.01, 0.12, 0.76, 0.16)),
+            module(
+                "tremolo",
+                lfo(
+                    4.8,
+                    LfoWaveform::Sine,
+                    LfoPolarity::Unipolar,
+                    PhasePolicy::Retrigger,
+                    0x0054_5245_4d41,
+                ),
+            ),
+            module(
+                "tremolo-depth",
+                scale(0.90, 0.08, ControlUnit::Normalized, ControlUnit::Normalized),
+            ),
+            module(
+                "amp-product",
+                product(
+                    ControlUnit::Normalized,
+                    ControlUnit::Normalized,
+                    ControlUnit::Normalized,
+                ),
+            ),
+            module("amp", ModuleKind::Amplifier { fixed_gain: 1.0 }),
+            module("out", ModuleKind::Output),
+        ],
+        vec![
+            edge("note", "frequency", "osc", "frequency"),
+            edge("osc", "signal", "filter", "signal"),
+            edge("filter-lfo", "signal", "cutoff", "signal"),
+            edge("cutoff", "output", "filter", "cutoff"),
+            edge("note", "events", "amp-env", "events"),
+            edge("tremolo", "signal", "tremolo-depth", "signal"),
+            edge("amp-env", "envelope", "amp-product", "in0"),
+            edge("tremolo-depth", "output", "amp-product", "in1"),
+            edge("filter", "output", "amp", "signal"),
+            edge("amp-product", "output", "amp", "gain"),
+            edge("amp", "output", "out", "signal"),
+        ],
+        0.32,
+    );
     vec![
         ("baseline", baseline),
         ("twin", twin),
@@ -1212,7 +1850,146 @@ pub fn reference_instruments(preset: &crate::Preset) -> Vec<(&'static str, Graph
         ("velvet-circuit", velvet_circuit),
         ("acid-wire", acid_wire),
         ("dust", dust),
+        ("velvet-circuit-ii", velvet_circuit_ii),
+        ("sid-ghost", sid_ghost),
+        ("glass-tide", glass_tide),
+        ("signal-drift", signal_drift),
+        ("tremor", tremor),
     ]
+}
+
+/// Velvet Circuit II graph with a steady filter envelope for the educational modulation tour.
+pub fn modulation_tour_graph(preset: &crate::Preset) -> GraphDef {
+    let mut graph = reference_instruments(preset)
+        .into_iter()
+        .find(|(name, _)| *name == "velvet-circuit-ii")
+        .map_or_else(|| baseline_graph(preset), |(_, graph)| graph);
+    graph.modules.push(module(
+        "filter-lfo-depth",
+        scale(0.4, 0.3, ControlUnit::Normalized, ControlUnit::Normalized),
+    ));
+    if let Some(connection) = graph.connections.iter_mut().find(|connection| {
+        connection.from.module == "filter-lfo" && connection.to.module == "filter-lfo-map"
+    }) {
+        connection.to = Endpoint::new("filter-lfo-depth", "signal");
+        graph.connections.push(edge(
+            "filter-lfo-depth",
+            "output",
+            "filter-lfo-map",
+            "signal",
+        ));
+    }
+    if let Some(module) = graph
+        .modules
+        .iter_mut()
+        .find(|module| module.id == "filter-env")
+        && let ModuleKind::Adsr {
+            attack,
+            decay,
+            sustain,
+            release,
+        } = &mut module.kind
+    {
+        *attack = 0.0;
+        *decay = 0.0;
+        *sustain = 1.0;
+        *release = 0.0;
+    }
+    graph
+}
+
+fn module(id: &str, kind: ModuleKind) -> ModuleDef {
+    ModuleDef {
+        id: id.into(),
+        kind,
+    }
+}
+fn modulation_graph(
+    modules: Vec<ModuleDef>,
+    connections: Vec<Connection>,
+    instrument_gain: f32,
+) -> GraphDef {
+    GraphDef {
+        modules,
+        connections,
+        output: "out".into(),
+        lifecycle_envelope: "amp-env".into(),
+        instrument_gain,
+    }
+}
+fn oscillator(waveform: Wave, fine_cents: f32) -> ModuleKind {
+    ModuleKind::Oscillator {
+        waveform,
+        mode: OscMode::Polyblep,
+        coarse_semitones: 0,
+        fine_cents,
+        pulse_width: 0.5,
+    }
+}
+fn adsr(attack: f32, decay: f32, sustain: f32, release: f32) -> ModuleKind {
+    ModuleKind::Adsr {
+        attack,
+        decay,
+        sustain,
+        release,
+    }
+}
+fn lfo(
+    rate_hz: f32,
+    waveform: LfoWaveform,
+    polarity: LfoPolarity,
+    phase_policy: PhasePolicy,
+    seed: u64,
+) -> ModuleKind {
+    ModuleKind::Lfo {
+        rate_hz,
+        waveform,
+        polarity,
+        phase_policy,
+        seed,
+    }
+}
+fn scale(scale: f32, offset: f32, input_unit: ControlUnit, output_unit: ControlUnit) -> ModuleKind {
+    ModuleKind::ControlScale {
+        scale,
+        offset,
+        input_unit,
+        output_unit,
+    }
+}
+fn curve(
+    kind: ControlCurveKind,
+    output_unit: ControlUnit,
+    minimum: f32,
+    maximum: f32,
+) -> ModuleKind {
+    ModuleKind::ControlCurve {
+        kind,
+        input_unit: ControlUnit::Normalized,
+        output_unit,
+        minimum,
+        maximum,
+        exponent: 2.0,
+    }
+}
+fn product(
+    left_unit: ControlUnit,
+    right_unit: ControlUnit,
+    output_unit: ControlUnit,
+) -> ModuleKind {
+    ModuleKind::ControlMultiply {
+        left_unit,
+        right_unit,
+        output_unit,
+    }
+}
+fn filter(mode: FilterMode, cutoff_hz: f32, resonance: f32) -> ModuleKind {
+    ModuleKind::Filter {
+        mode,
+        cutoff_hz,
+        resonance,
+        output_gain: 1.0,
+    }
 }
 
 pub fn filter_tour_graph() -> GraphDef {
@@ -1504,6 +2281,26 @@ impl GraphInstance {
                     self.voice_id,
                 ));
             }
+            match &module.kind {
+                ModuleKind::RandomControl { seed, .. } => {
+                    self.states[index].noise = crate::dsp::noise::WhiteNoise::new(
+                        crate::dsp::modulation::derive_modulation_seed(
+                            *seed,
+                            &module.id,
+                            self.voice_id,
+                        ),
+                    );
+                }
+                ModuleKind::Lfo {
+                    phase_policy: PhasePolicy::Randomized,
+                    seed,
+                    ..
+                } => {
+                    self.states[index].phase =
+                        crate::dsp::modulation::randomized_phase(*seed, &module.id, self.voice_id);
+                }
+                _ => {}
+            }
         }
         self.note_frequency = 440.;
         self.velocity = 0.;
@@ -1526,6 +2323,17 @@ impl GraphInstance {
         for s in &mut self.states {
             s.started = false;
         }
+        for (index, module) in self.graph.modules.iter().enumerate() {
+            if matches!(
+                module.kind,
+                ModuleKind::Lfo {
+                    phase_policy: PhasePolicy::Retrigger,
+                    ..
+                }
+            ) {
+                self.states[index].phase = 0.0;
+            }
+        }
     }
     pub fn note_off(&mut self) {
         self.gate = 0.;
@@ -1536,6 +2344,20 @@ impl GraphInstance {
         self.graph.inputs[module][slot].map_or(0., |s| self.values[s.module].get(s.port))
     }
     pub fn render_sample(&mut self, sample_rate: f32) -> f32 {
+        self.render_sample_inner(sample_rate, None)
+    }
+    fn render_sample_prepared(
+        &mut self,
+        sample_rate: f32,
+        cutoff_lookup: &crate::dsp::filter::CutoffLookup,
+    ) -> f32 {
+        self.render_sample_inner(sample_rate, Some(cutoff_lookup))
+    }
+    fn render_sample_inner(
+        &mut self,
+        sample_rate: f32,
+        cutoff_lookup: Option<&crate::dsp::filter::CutoffLookup>,
+    ) -> f32 {
         for &index in &self.graph.order {
             let kind = &self.parameters[index];
             let inputs = self.graph.inputs[index];
@@ -1569,11 +2391,22 @@ impl GraphInstance {
                         state.pulse = *pulse_width;
                         state.started = true;
                     }
-                    state.hz += (target - state.hz) * 0.002;
-                    let width = inputs[1]
+                    let frequency_is_modulated = inputs[0].is_some_and(|src| {
+                        !matches!(self.parameters[src.module], ModuleKind::NoteInput)
+                    });
+                    if frequency_is_modulated {
+                        state.hz = target;
+                    } else {
+                        state.hz += (target - state.hz) * 0.002;
+                    }
+                    let width_target = inputs[1]
                         .map_or(*pulse_width, |src| self.values[src.module].get(src.port))
                         .clamp(0.05, 0.95);
-                    state.pulse += (width - state.pulse) * 0.001;
+                    if inputs[1].is_some() {
+                        state.pulse = width_target;
+                    } else {
+                        state.pulse += (width_target - state.pulse) * 0.001;
+                    }
                     let dt = (state.hz as f64 / sample_rate as f64).clamp(0., 0.499);
                     let current =
                         crate::dsp::osc(state.phase, *waveform, *mode, dt, state.pulse as f64);
@@ -1660,10 +2493,20 @@ impl GraphInstance {
                         state.filter_q += (target_q - state.filter_q) * state.filter_smoothing;
                         state.filter_q
                     };
-                    let filtered =
+                    let filtered = if let Some(lookup) = cutoff_lookup {
+                        state.filter.process_prepared(
+                            signal,
+                            dynamic_cutoff,
+                            dynamic_q,
+                            sample_rate,
+                            *mode,
+                            lookup,
+                        )
+                    } else {
                         state
                             .filter
-                            .process(signal, dynamic_cutoff, dynamic_q, sample_rate, *mode);
+                            .process(signal, dynamic_cutoff, dynamic_q, sample_rate, *mode)
+                    };
                     out.audio = filtered * *output_gain;
                 }
                 ModuleKind::ControlScale { scale, offset, .. } => {
@@ -1673,6 +2516,72 @@ impl GraphInstance {
                     for (input, gain) in gains.iter().enumerate() {
                         out.control += self.input(index, input) * *gain;
                     }
+                }
+                ModuleKind::Lfo {
+                    rate_hz,
+                    waveform,
+                    polarity,
+                    ..
+                } => {
+                    let rate = inputs[0]
+                        .map(|src| self.values[src.module].get(src.port))
+                        .filter(|value| value.is_finite())
+                        .unwrap_or(*rate_hz)
+                        .clamp(0.01, 100.0);
+                    let state = &mut self.states[index];
+                    let mut lfo = crate::dsp::modulation::Lfo::from_phase(state.phase);
+                    out.control = lfo.tick(rate, sample_rate, *waveform, *polarity);
+                    state.phase = lfo.phase();
+                }
+                ModuleKind::RandomControl { unit, .. } => {
+                    let random = self.states[index].noise.next_bipolar();
+                    out.control = if *unit == ControlUnit::Normalized {
+                        (random + 1.0) * 0.5
+                    } else {
+                        random
+                    };
+                }
+                ModuleKind::SampleHold { rate_hz, .. } => {
+                    let input = self.input(index, 0);
+                    let state = &mut self.states[index];
+                    if !state.started {
+                        state.hz = input;
+                        state.started = true;
+                    }
+                    state.phase += *rate_hz as f64 / sample_rate as f64;
+                    if state.phase >= 1.0 {
+                        state.phase = state.phase.rem_euclid(1.0);
+                        state.hz = input;
+                    }
+                    out.control = state.hz;
+                }
+                ModuleKind::ControlMultiply { .. } => {
+                    out.control = self.input(index, 0) * self.input(index, 1);
+                }
+                ModuleKind::ControlCurve {
+                    kind,
+                    minimum,
+                    maximum,
+                    exponent,
+                    ..
+                } => {
+                    out.control = crate::dsp::modulation::map_control(
+                        self.input(index, 0),
+                        *kind,
+                        *minimum,
+                        *maximum,
+                        *exponent,
+                    );
+                }
+                ModuleKind::PitchRatio { input_unit } => {
+                    let value = self.input(index, 0);
+                    out.control = match input_unit {
+                        ControlUnit::Cents => crate::dsp::modulation::pitch_ratio_cents(value),
+                        ControlUnit::Semitones => {
+                            crate::dsp::modulation::pitch_ratio_semitones(value)
+                        }
+                        _ => 1.0,
+                    };
                 }
                 ModuleKind::Output => out.audio = self.input(index, 0),
             }
@@ -1738,6 +2647,7 @@ impl Default for VoiceSlot {
 pub struct GraphEngine {
     sample_rate: f32,
     graph: std::sync::Arc<CompiledGraph>,
+    cutoff_lookup: Option<crate::dsp::filter::CutoffLookup>,
     voices: Vec<(VoiceSlot, GraphInstance)>,
     clock: u64,
     age: u64,
@@ -1770,6 +2680,12 @@ impl GraphEngine {
             return Err("invalid graph engine configuration".into());
         }
         let graph = std::sync::Arc::new(graph);
+        let needs_cutoff_lookup = graph.modules.iter().enumerate().any(|(index, module)| {
+            matches!(module.kind, ModuleKind::Filter { .. }) && graph.inputs[index][1].is_some()
+        });
+        let cutoff_lookup = needs_cutoff_lookup
+            .then(|| crate::dsp::filter::CutoffLookup::new(sample_rate))
+            .transpose()?;
         let mut voices = Vec::with_capacity(MAX_VOICES);
         for voice_id in 0..MAX_VOICES {
             voices.push((
@@ -1781,6 +2697,7 @@ impl GraphEngine {
         Ok(Self {
             sample_rate,
             graph,
+            cutoff_lookup,
             voices,
             clock: 0,
             age: 0,
@@ -1878,6 +2795,11 @@ impl GraphEngine {
     }
     pub fn graph_memory_per_voice(&self) -> usize {
         self.graph.memory_per_voice
+    }
+    pub fn filter_lookup_memory_bytes(&self) -> usize {
+        self.cutoff_lookup
+            .as_ref()
+            .map_or(0, crate::dsp::filter::CutoffLookup::memory_bytes)
     }
     /// Resolve and validate an update outside rendering; bounded queue stores only compact indices/enums.
     pub fn schedule_parameter(
@@ -2100,7 +3022,10 @@ impl GraphEngine {
                 if instance.lifecycle_idle() && !slot.held {
                     continue;
                 }
-                let mut s = instance.render_sample(self.sample_rate);
+                let mut s = match &self.cutoff_lookup {
+                    Some(lookup) => instance.render_sample_prepared(self.sample_rate, lookup),
+                    None => instance.render_sample(self.sample_rate),
+                };
                 self.nonfinite_samples = self
                     .nonfinite_samples
                     .saturating_add(instance.take_nonfinite_values().saturating_mul(2));
@@ -2716,5 +3641,213 @@ mod runtime_tests {
         let mut repeated = [0.0; 512];
         engine.render(&mut repeated).unwrap();
         assert_eq!(first, repeated);
+    }
+
+    #[test]
+    fn modulation_reference_voices_are_deterministic_independent_and_finite() {
+        for name in [
+            "velvet-circuit-ii",
+            "sid-ghost",
+            "glass-tide",
+            "signal-drift",
+            "tremor",
+        ] {
+            let graph = reference_instruments(&crate::Preset::default())
+                .into_iter()
+                .find(|(candidate, _)| *candidate == name)
+                .unwrap()
+                .1
+                .compile()
+                .unwrap();
+            let mut first_engine = GraphEngine::from_graph(48_000.0, graph.clone(), 1.0).unwrap();
+            let mut second_engine = GraphEngine::from_graph(48_000.0, graph, 1.0).unwrap();
+            for note in [60, 64, 67] {
+                first_engine.note_on(note, Some(48_000 * 3)).unwrap();
+                second_engine.note_on(note, Some(48_000 * 3)).unwrap();
+            }
+            let mut first = [0.0; 4096];
+            let mut second = [0.0; 4096];
+            first_engine.render(&mut first).unwrap();
+            for block in second.chunks_mut(126) {
+                second_engine.render(block).unwrap();
+            }
+            assert_eq!(first, second, "{name} output should repeat after reset");
+            assert!(
+                first.iter().all(|sample| sample.is_finite()),
+                "{name} output must remain finite"
+            );
+            assert!(
+                first.iter().any(|sample| sample.abs() > 0.00001),
+                "{name} should be audible"
+            );
+            first_engine.reset();
+            first_engine.note_on(60, Some(48_000 * 3)).unwrap();
+            let mut repeated = [0.0; 4096];
+            first_engine.render(&mut repeated).unwrap();
+            second_engine.reset();
+            second_engine.note_on(60, Some(48_000 * 3)).unwrap();
+            let mut replayed = [0.0; 4096];
+            second_engine.render(&mut replayed).unwrap();
+            assert_eq!(repeated, replayed, "{name} reset must restore seeded state");
+        }
+    }
+
+    #[test]
+    fn randomized_lfo_state_is_voice_local_and_retrigger_policy_is_explicit() {
+        let definition = reference_instruments(&crate::Preset::default())
+            .into_iter()
+            .find(|(name, _)| *name == "velvet-circuit-ii")
+            .unwrap()
+            .1;
+        let compiled = std::sync::Arc::new(definition.compile().unwrap());
+        let mut a = GraphInstance::new(compiled.clone(), 1);
+        let b = GraphInstance::new(compiled, 2);
+        let lfo = a
+            .graph
+            .modules
+            .iter()
+            .position(|module| module.id == "vibrato")
+            .unwrap();
+        let phase_a = a.states[lfo].phase;
+        let phase_b = b.states[lfo].phase;
+        assert_ne!(phase_a, phase_b);
+        a.note_on(440.0, 1.0);
+        let pulse = a
+            .graph
+            .modules
+            .iter()
+            .position(|module| module.id == "pulse-lfo")
+            .unwrap();
+        let initial = a.states[pulse].phase;
+        for _ in 0..100 {
+            a.render_sample(48_000.0);
+        }
+        let advanced = a.states[pulse].phase;
+        assert_ne!(initial, advanced);
+        a.note_on(440.0, 1.0);
+        assert_eq!(a.states[pulse].phase, advanced);
+        assert_ne!(a.states[lfo].phase, a.states[pulse].phase);
+
+        let sid = reference_instruments(&crate::Preset::default())
+            .into_iter()
+            .find(|(name, _)| *name == "sid-ghost")
+            .unwrap()
+            .1;
+        let mut retriggered = GraphInstance::new(std::sync::Arc::new(sid.compile().unwrap()), 3);
+        let vib = retriggered
+            .graph
+            .modules
+            .iter()
+            .position(|module| module.id == "vibrato")
+            .unwrap();
+        retriggered.note_on(440.0, 1.0);
+        for _ in 0..128 {
+            retriggered.render_sample(48_000.0);
+        }
+        retriggered.note_on(440.0, 1.0);
+        assert_eq!(retriggered.states[vib].phase, 0.0);
+    }
+
+    #[test]
+    fn pitch_vibrato_produces_symmetric_five_hertz_fft_sidebands() {
+        use rustfft::{FftPlanner, num_complex::Complex};
+
+        let graph = modulation_graph(
+            vec![
+                module("note", ModuleKind::NoteInput),
+                module(
+                    "vibrato",
+                    lfo(
+                        5.0,
+                        LfoWaveform::Sine,
+                        LfoPolarity::Bipolar,
+                        PhasePolicy::Retrigger,
+                        5,
+                    ),
+                ),
+                module(
+                    "depth",
+                    scale(5.0, 0.0, ControlUnit::Bipolar, ControlUnit::Cents),
+                ),
+                module(
+                    "ratio",
+                    ModuleKind::PitchRatio {
+                        input_unit: ControlUnit::Cents,
+                    },
+                ),
+                module(
+                    "frequency",
+                    product(
+                        ControlUnit::Hertz,
+                        ControlUnit::Unitless,
+                        ControlUnit::Hertz,
+                    ),
+                ),
+                module("osc", oscillator(Wave::Sine, 0.0)),
+                module("amp-env", adsr(0.0, 0.0, 1.0, 0.0)),
+                module("amp", ModuleKind::Amplifier { fixed_gain: 1.0 }),
+                module("out", ModuleKind::Output),
+            ],
+            vec![
+                edge("vibrato", "signal", "depth", "signal"),
+                edge("depth", "output", "ratio", "signal"),
+                edge("ratio", "output", "frequency", "in1"),
+                edge("note", "frequency", "frequency", "in0"),
+                edge("frequency", "output", "osc", "frequency"),
+                edge("osc", "signal", "amp", "signal"),
+                edge("note", "events", "amp-env", "events"),
+                edge("amp-env", "envelope", "amp", "gain"),
+                edge("amp", "output", "out", "signal"),
+            ],
+            0.5,
+        );
+        let mut engine = GraphEngine::from_graph(48_000.0, graph.compile().unwrap(), 1.0).unwrap();
+        engine.note_on(69, None).unwrap();
+        let frames = 4 * 48_000;
+        let mut stereo = vec![0.0; frames * 2];
+        engine.render(&mut stereo).unwrap();
+        let mut spectrum = stereo
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .enumerate()
+            .map(|(index, frame)| {
+                let window =
+                    0.5 - 0.5 * (std::f32::consts::TAU * index as f32 / frames as f32).cos();
+                Complex::new(frame[0] * window, 0.0)
+            })
+            .collect::<Vec<_>>();
+        FftPlanner::<f32>::new()
+            .plan_fft_forward(frames)
+            .process(&mut spectrum);
+        let bin_hz = 48_000.0 / frames as f32;
+        let magnitude = |hz: f32| {
+            let center = (hz / bin_hz).round() as usize;
+            spectrum[center - 1..=center + 1]
+                .iter()
+                .map(|value| value.norm())
+                .fold(0.0_f32, f32::max)
+        };
+        let carrier = magnitude(440.0);
+        let lower = magnitude(435.0);
+        let upper = magnitude(445.0);
+        assert!(carrier > 1.0);
+        assert!(
+            lower / carrier > 0.05,
+            "lower sideband ratio={}",
+            lower / carrier
+        );
+        assert!(
+            upper / carrier > 0.05,
+            "upper sideband ratio={}",
+            upper / carrier
+        );
+        println!(
+            "5Hz, 5-cent vibrato FFT: carrier 440Hz={carrier:.3}, lower 435Hz={:.3} ({:.3}), upper 445Hz={:.3} ({:.3})",
+            lower,
+            lower / carrier,
+            upper,
+            upper / carrier,
+        );
     }
 }

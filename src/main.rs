@@ -274,7 +274,22 @@ fn make_engine(
     demo_name: Option<&str>,
 ) -> Result<Engine, String> {
     preset.validate()?;
-    let graph = if demo_name == Some("filter-tour") {
+    let use_modulation_tour = demo_name == Some("modulation-tour")
+        && matches!(instrument, "baseline" | "velvet-circuit-ii");
+    let instrument = if instrument == "baseline" {
+        match demo_name {
+            Some("modulation-tour" | "evolving-pad") => "velvet-circuit-ii",
+            Some("delayed-vibrato" | "pulse-width-sweep") => "sid-ghost",
+            Some("random-steps") => "signal-drift",
+            Some("rhythmic-modulation") => "tremor",
+            _ => instrument,
+        }
+    } else {
+        instrument
+    };
+    let graph = if use_modulation_tour {
+        patchwork::graph::modulation_tour_graph(&preset)
+    } else if demo_name == Some("filter-tour") {
         filter_tour_graph()
     } else if demo_name == Some("cutoff-sweep") {
         cutoff_sweep_graph(&preset, 0.8)
@@ -299,6 +314,43 @@ fn schedule_demo_parameters(
     instrument: &str,
 ) -> Result<(), String> {
     match demo_name {
+        Some("modulation-tour") if matches!(instrument, "baseline" | "velvet-circuit-ii") => {
+            let sections = [
+                (0, 0.0, 0.0, 0.0, 0.5),
+                (3, 3.2, 0.0, 0.0, 0.5),
+                (6, 0.0, 0.0, 0.42, 0.29),
+                (9, 0.0, 0.0, 0.0, 0.5),
+                (12, 0.0, 0.9, 0.0, 0.5),
+                (15, 3.2, 0.9, 0.42, 0.29),
+            ];
+            for (second, vibrato, drift, pwm, pwm_offset) in sections {
+                let sample = sr as u64 * second;
+                for (module, scale) in [
+                    ("vibrato-depth", vibrato),
+                    ("drift-depth", drift),
+                    ("pulse-width", pwm),
+                    (
+                        "filter-lfo-depth",
+                        if second == 9 || second == 15 {
+                            0.4
+                        } else {
+                            0.0
+                        },
+                    ),
+                ] {
+                    let offset = match module {
+                        "pulse-width" => pwm_offset,
+                        "filter-lfo-depth" => 0.3,
+                        _ => 0.0,
+                    };
+                    engine.schedule_parameter(
+                        sample,
+                        module,
+                        ParameterUpdate::ControlScale { scale, offset },
+                    )?;
+                }
+            }
+        }
         Some("filter-tour") => {
             for (second, off, on) in [(2, 0, 1), (4, 1, 2), (6, 2, 3)] {
                 engine.schedule_parameter(
@@ -574,7 +626,45 @@ fn demo(name: &str, sr: u32) -> Result<(Vec<NoteEvent>, f32), String> {
         "noise-percussion" => (0..24).filter(|step| ![3,7,11,15,19].contains(step)).map(|step|NoteEvent{sample:step as u64*sr as u64/4,note:60,on:true,velocity:1.0,gate_frames:sr as u64/12}).collect(),
         "filter-tour" => [0,2,4,6].iter().map(|second|NoteEvent{sample:*second as u64*sr as u64,note:57,on:true,velocity:1.0,gate_frames:sr as u64*9/5}).collect(),
         "cutoff-sweep" | "cutoff-sweep-resonant" => vec![NoteEvent{sample:0,note:45,on:true,velocity:1.0,gate_frames:sr as u64*7}],
-        _ => return Err("demos: oscillator-tour, arpeggio, polyphony, graph-comparison, detuning, sub-oscillator, parameter-movement, filter-tour, cutoff-sweep, cutoff-sweep-resonant, bass-phrase, pad-progression, resonant-lead, noise-percussion".into()),
+        "modulation-tour" => [
+            (0, 60, 3), (3, 64, 3), (6, 67, 3), (9, 72, 3), (12, 67, 3), (15, 64, 3),
+        ].iter().map(|(second, note, duration)| NoteEvent {
+            sample: *second as u64 * sr as u64,
+            note: *note,
+            on: true,
+            velocity: 0.82,
+            gate_frames: *duration as u64 * sr as u64 - sr as u64 / 5,
+        }).collect(),
+        "delayed-vibrato" => vec![NoteEvent { sample: 0, note: 69, on: true, velocity: 0.9, gate_frames: sr as u64 * 8 }],
+        "pulse-width-sweep" => [(0, 60), (2, 67), (4, 72), (6, 67)].iter().map(|(second, note)| NoteEvent {
+            sample: *second as u64 * sr as u64,
+            note: *note,
+            on: true,
+            velocity: 0.9,
+            gate_frames: sr as u64 * 3 / 2,
+        }).collect(),
+        "evolving-pad" => [48, 55, 60, 64].iter().map(|note| NoteEvent {
+            sample: 0,
+            note: *note,
+            on: true,
+            velocity: 0.72,
+            gate_frames: sr as u64 * 16,
+        }).collect(),
+        "random-steps" => [(0, 45), (3, 52), (6, 57), (9, 55), (12, 48), (15, 52)].iter().map(|(second, note)| NoteEvent {
+            sample: *second as u64 * sr as u64,
+            note: *note,
+            on: true,
+            velocity: 0.85,
+            gate_frames: sr as u64 * 5 / 2,
+        }).collect(),
+        "rhythmic-modulation" => (0..16).step_by(2).map(|step| NoteEvent {
+            sample: step as u64 * beat,
+            note: [48, 48, 55, 53, 45, 45, 53, 48][step / 2],
+            on: true,
+            velocity: 0.9,
+            gate_frames: beat * 3 / 2,
+        }).collect(),
+        _ => return Err("demos: oscillator-tour, arpeggio, polyphony, graph-comparison, detuning, sub-oscillator, parameter-movement, filter-tour, cutoff-sweep, cutoff-sweep-resonant, bass-phrase, pad-progression, resonant-lead, noise-percussion, modulation-tour, delayed-vibrato, pulse-width-sweep, evolving-pad, random-steps, rhythmic-modulation".into()),
     };
     Ok((
         events,
@@ -587,6 +677,11 @@ fn demo(name: &str, sr: u32) -> Result<(Vec<NoteEvent>, f32), String> {
             "noise-percussion" => 6.0,
             "filter-tour" => 8.0,
             "cutoff-sweep" | "cutoff-sweep-resonant" => 8.0,
+            "modulation-tour" | "random-steps" => 18.0,
+            "delayed-vibrato" => 10.0,
+            "pulse-width-sweep" => 9.0,
+            "evolving-pad" => 19.0,
+            "rhythmic-modulation" => 9.0,
             _ => 8.,
         },
     ))
@@ -797,7 +892,7 @@ fn run() -> Result<(), String> {
     match Cli::parse().cmd {
         Command::Demos => {
             println!(
-                "oscillator-tour\narpeggio\npolyphony\ngraph-comparison\ndetuning\nsub-oscillator\nparameter-movement\nfilter-tour\ncutoff-sweep\ncutoff-sweep-resonant\nbass-phrase\npad-progression\nresonant-lead\nnoise-percussion"
+                "oscillator-tour\narpeggio\npolyphony\ngraph-comparison\ndetuning\nsub-oscillator\nparameter-movement\nfilter-tour\ncutoff-sweep\ncutoff-sweep-resonant\nbass-phrase\npad-progression\nresonant-lead\nnoise-percussion\nmodulation-tour\ndelayed-vibrato\npulse-width-sweep\nevolving-pad\nrandom-steps\nrhythmic-modulation"
             );
             Ok(())
         }
@@ -1039,9 +1134,11 @@ fn run() -> Result<(), String> {
                 e.render(&mut b)?
             }
             let t = start.elapsed().as_secs_f64();
+            let lookup_memory = e.filter_lookup_memory_bytes();
             print_output_statistics("Benchmark output", e.output_statistics());
             println!(
-                "instrument={instrument} modules/voice={modules} memory_32voices={memory}B compile={compile_time:.6}s prepare={prepare_time:.6}s render_10s={t:.6}s throughput={:.2}x",
+                "instrument={instrument} modules/voice={modules} graph_state_32voices={memory}B cutoff_lookup={lookup_memory}B prepared_graph_state_plus_lookup={}B compile={compile_time:.6}s prepare={prepare_time:.6}s render_10s={t:.6}s throughput={:.2}x",
+                memory + lookup_memory,
                 10. / t
             );
             Ok(())

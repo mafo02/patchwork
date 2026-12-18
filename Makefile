@@ -24,6 +24,14 @@ test:
 	cargo run --release -- render --demo filter-tour --output /tmp/patchwork-filter-tour.wav
 	cargo run --release -- render --demo cutoff-sweep --output /tmp/patchwork-cutoff-sweep.wav
 	cargo run --release -- render --demo cutoff-sweep-resonant --output /tmp/patchwork-cutoff-sweep-resonant.wav
+	cargo run --release -- render --demo modulation-tour --output /tmp/patchwork-modulation-tour.wav
+	cargo run --release -- render --demo delayed-vibrato --output /tmp/patchwork-delayed-vibrato.wav
+	cargo run --release -- render --demo pulse-width-sweep --output /tmp/patchwork-pulse-width-sweep.wav
+	cargo run --release -- render --demo evolving-pad --output /tmp/patchwork-evolving-pad.wav
+	cargo run --release -- render --demo random-steps --output /tmp/patchwork-random-steps-a.wav
+	cargo run --release -- render --demo random-steps --output /tmp/patchwork-random-steps-b.wav
+	cmp /tmp/patchwork-random-steps-a.wav /tmp/patchwork-random-steps-b.wav
+	cargo run --release -- render --demo rhythmic-modulation --output /tmp/patchwork-rhythmic-modulation.wav
 	cargo run --release -- render --note A4 --volume 0.8 --output /tmp/patchwork-volume-override.wav
 	cargo run --release -- analyze --instrument foundation --note A4 --wave saw
 	cargo run --release -- presets validate soft-sine
@@ -46,9 +54,14 @@ bench:
 	cargo run --release -- bench --instrument acid-wire
 	cargo run --release -- bench --instrument dust
 	cargo run --release -- bench --instrument filter-sweep
+	cargo run --release -- bench --instrument velvet-circuit-ii
+	cargo run --release -- bench --instrument sid-ghost
+	cargo run --release -- bench --instrument glass-tide
+	cargo run --release -- bench --instrument signal-drift
+	cargo run --release -- bench --instrument tremor
 spectral:
 	cargo run --release -- spectral
 stress:
-	cargo run --release -- stress --instrument velvet-circuit --seconds 600
+	cargo run --release -- stress --instrument velvet-circuit-ii --seconds 600
 clean:
 	cargo clean

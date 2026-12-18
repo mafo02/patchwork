@@ -1,5 +1,52 @@
 use crate::graph::FilterMode;
 
+const CUTOFF_LOOKUP_POINTS: usize = 8193;
+
+/// Sample-rate-specific interpolation table prepared before audio rendering.
+/// The dense linear-Hz grid bounds coefficient error while avoiding `tan` in
+/// the sample callback for continuously modulated cutoffs.
+pub struct CutoffLookup {
+    sample_rate: f32,
+    maximum_hz: f32,
+    step_hz: f32,
+    tangent: Box<[f32]>,
+}
+
+impl CutoffLookup {
+    pub fn new(sample_rate: f32) -> Result<Self, String> {
+        if !sample_rate.is_finite() || sample_rate < 8_000.0 {
+            return Err("filter lookup sample rate must be finite and at least 8 kHz".into());
+        }
+        let maximum_hz = 20_000.0_f32.min(sample_rate * 0.45);
+        let step_hz = (maximum_hz - 20.0) / (CUTOFF_LOOKUP_POINTS - 1) as f32;
+        let tangent = (0..CUTOFF_LOOKUP_POINTS)
+            .map(|index| {
+                let hz = 20.0 + index as f32 * step_hz;
+                (std::f32::consts::PI * hz / sample_rate).tan()
+            })
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Ok(Self {
+            sample_rate,
+            maximum_hz,
+            step_hz,
+            tangent,
+        })
+    }
+
+    pub fn memory_bytes(&self) -> usize {
+        self.tangent.len() * std::mem::size_of::<f32>()
+    }
+
+    fn tangent(&self, cutoff_hz: f32) -> f32 {
+        let position = ((cutoff_hz.clamp(20.0, self.maximum_hz) - 20.0) / self.step_hz)
+            .clamp(0.0, (self.tangent.len() - 1) as f32);
+        let index = (position as usize).min(self.tangent.len() - 2);
+        let fraction = position - index as f32;
+        self.tangent[index] + (self.tangent[index + 1] - self.tangent[index]) * fraction
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TptSvf {
     ic1eq: f32,
@@ -28,6 +75,30 @@ impl TptSvf {
         sample_rate: f32,
         mode: FilterMode,
     ) -> f32 {
+        self.process_inner(input, cutoff_hz, q, sample_rate, mode, None)
+    }
+
+    pub fn process_prepared(
+        &mut self,
+        input: f32,
+        cutoff_hz: f32,
+        q: f32,
+        sample_rate: f32,
+        mode: FilterMode,
+        lookup: &CutoffLookup,
+    ) -> f32 {
+        self.process_inner(input, cutoff_hz, q, sample_rate, mode, Some(lookup))
+    }
+
+    fn process_inner(
+        &mut self,
+        input: f32,
+        cutoff_hz: f32,
+        q: f32,
+        sample_rate: f32,
+        mode: FilterMode,
+        lookup: Option<&CutoffLookup>,
+    ) -> f32 {
         if !sample_rate.is_finite() || sample_rate < 8_000.0 || !input.is_finite() {
             self.reset();
             return 0.0;
@@ -44,7 +115,12 @@ impl TptSvf {
             self.q.clamp(0.5, 10.0)
         };
         if !self.initialized || cutoff != self.cutoff || q != self.q {
-            let g = (std::f32::consts::PI * cutoff / sample_rate).tan();
+            let g = lookup
+                .filter(|table| table.sample_rate == sample_rate)
+                .map_or_else(
+                    || (std::f32::consts::PI * cutoff / sample_rate).tan(),
+                    |table| table.tangent(cutoff),
+                );
             self.k = 1.0 / q;
             self.a1 = 1.0 / (1.0 + g * (g + self.k));
             self.a2 = g * self.a1;
@@ -226,5 +302,47 @@ mod tests {
         );
         assert_eq!(independent.ic1eq, 0.0);
         assert_eq!(independent.ic2eq, 0.0);
+    }
+
+    #[test]
+    fn prepared_cutoff_lookup_tracks_exact_tpt_coefficients_and_sweep() {
+        let lookup = CutoffLookup::new(48_000.0).unwrap();
+        let mut maximum_relative_coefficient_error = 0.0_f32;
+        for sample in 0..100_000 {
+            let t = sample as f32 / 99_999.0;
+            let cutoff = 20.0 + 19_980.0 * t;
+            let exact = (std::f32::consts::PI * cutoff / 48_000.0).tan();
+            let interpolated = lookup.tangent(cutoff);
+            maximum_relative_coefficient_error = maximum_relative_coefficient_error
+                .max((exact - interpolated).abs() / exact.max(1e-9));
+        }
+        assert!(maximum_relative_coefficient_error < 0.000_002);
+
+        let mut exact = TptSvf::default();
+        let mut prepared = TptSvf::default();
+        let mut maximum_audio_error = 0.0_f32;
+        for frame in 0..48_000 {
+            let t = frame as f32 / 47_999.0;
+            let cutoff = 80.0 + 12_000.0 * t;
+            let input = (std::f32::consts::TAU * 220.0 * frame as f32 / 48_000.0).sin();
+            let a = exact.process(input, cutoff, 0.8, 48_000.0, FilterMode::LowPass);
+            let b = prepared.process_prepared(
+                input,
+                cutoff,
+                0.8,
+                48_000.0,
+                FilterMode::LowPass,
+                &lookup,
+            );
+            maximum_audio_error = maximum_audio_error.max((a - b).abs());
+        }
+        assert!(
+            maximum_audio_error < 0.000_2,
+            "maximum audio error {maximum_audio_error}"
+        );
+        println!(
+            "prepared filter lookup: max relative tan error={maximum_relative_coefficient_error:.8}, 48kHz swept-audio max absolute error={maximum_audio_error:.8}, table={} bytes",
+            lookup.memory_bytes()
+        );
     }
 }

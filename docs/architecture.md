@@ -1,6 +1,6 @@
 # Architecture
 
-Status: Core-first Rust engine with typed modular graph, subtractive synthesis and responsive instrument audition, M2.4.
+Status: Core-first Rust engine with typed modular graph, subtractive synthesis, responsive audition and per-voice modulation, M2.5.
 
 ## 1. Architectural intent
 
@@ -123,9 +123,11 @@ The modular engine is based on five conceptual abstractions:
 
 Ports distinguish audio, control and musical events.
 
-The graph catalogue has eleven module types: NoteInput, Oscillator, ADSR, Constant, Mixer, Amplifier, Output, Noise, Multimode Filter, Control Scale and Control Mixer. The compiler validates module parameters, typed ports, connection direction, required inputs, voice lifecycle and resource limits. It resolves connections into an immutable execution plan with deterministic topological ordering and rejects cycles.
+The graph catalogue has seventeen module types: NoteInput, Oscillator, ADSR, Constant, Mixer, Amplifier, Output, Noise, Multimode Filter, Control Scale, Control Mixer, LFO, Random Control, Sample and Hold, Control Multiply, Control Curve and Pitch Ratio. The compiler validates module parameters, typed ports, connection direction, required inputs, voice lifecycle and resource limits. It resolves connections into an immutable execution plan with deterministic topological ordering and rejects cycles.
 
-Each of the 32 voices owns an independent, preallocated instance of the same compiled graph, including separate oscillator, noise, filter and envelope state. Execution is sample-by-sample in topological order, with module values stored in per-instance arrays. Module parameters can be updated at sample timestamps without rebuilding the graph. Note events target each voice's lifecycle ADSR; additional envelopes receive note events through their connections. Baseline presets and all seven reference instruments use this executor.
+Each of the 32 voices owns an independent, preallocated instance of the same compiled graph, including separate oscillator, noise, filter, envelope, LFO, random and sample-and-hold state. Execution is sample-by-sample in topological order, with module values stored in per-instance arrays. Module parameters can be updated at sample timestamps without rebuilding the graph. Note events target each voice's lifecycle ADSR; additional envelopes receive note events through their connections. Baseline presets and all twelve reference instruments use this executor. LFO phase uses the engine sample clock with retrigger, per-voice continuous or deterministic randomized policies; no modulation state is shared between voices.
+
+Control ports carry explicit units (`Hertz`, `Normalized`, `Bipolar`, `Unitless`, `Semitones`, `Cents` or `Quality`). Compiler validation checks multiplication dimensions, and pitch conversion turns cents/semitones into a unitless ratio before multiplication by note frequency. Nonlinear curves map normalized controls to declared ranges. Connected oscillator frequency/pulse-width and filter cutoff inputs are applied directly per sample so continuous modulation is not softened by static-parameter smoothing. Dynamic TPT filter cutoffs use a sample-rate-specific 8,193-point tangent lookup prepared before playback; unmodulated graph nodes do not allocate one. The table path is covered by numerical comparison against exact tangent evaluation.
 
 The compiled graph and engine are prepared before playback. The render path follows resolved module indices and preallocated storage; it does not parse names, allocate buffers, or walk the original connection list. Summed voices use calibrated instrument output gain without active-voice normalization; master gain follows the polyphonic sum. A final ceiling limiter reports clipping, while cumulative output statistics measure RMS, peak, internal and polyphonic levels. Filter parameters use a native TPT state-variable filter. Limits, gain calibration, DSP mathematics and resource costs are documented in [M2.1 graph notes](dsp/modular-graph.md) and [M2.2 DSP notes](dsp/m2.2.md).
 

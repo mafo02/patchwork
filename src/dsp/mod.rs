@@ -1,5 +1,6 @@
 pub(crate) mod envelope;
 pub mod filter;
+pub mod modulation;
 pub mod noise;
 pub(crate) mod oscillator;
 pub(crate) use envelope::Envelope;

@@ -6,7 +6,7 @@ Start the live keyboard audition with:
 cargo run --release -- audition
 ```
 
-Use `--instrument velvet-circuit`, `--preset soft-sine`, `--octave 1` or `--volume 0.7` to choose an instrument, compatible preset, starting octave or master level. The interface lets you audition the existing instruments without changing their synthesis graphs.
+Use `--instrument velvet-circuit-ii`, `--preset soft-sine`, `--octave 1` or `--volume 0.7` to choose an instrument, compatible preset, starting octave or master level. Arrow-key selection includes the five M2.5 instruments: Velvet Circuit II, SID Ghost, Glass Tide, Signal Drift and Tremor. Their modulation runs from each voice's sample clock while the UI is idle; there is no modulation editing screen.
 
 ## Play notes
 
@@ -54,4 +54,15 @@ cargo run --release -- bench-response --workload rapid-run --buffer-frames 128
 cargo run --release -- bench-response --workload repeated-note --buffer-frames 128 --seconds 60 --json-output /tmp/repeated-note.json
 ```
 
+For listening and rendering, the M2.5 examples are `modulation-tour`, `delayed-vibrato`, `pulse-width-sweep`, `evolving-pad`, `random-steps` and `rhythmic-modulation`. For example:
+
+```sh
+cargo run --release -- play --demo evolving-pad
+cargo run --release -- render --demo random-steps --output random-steps.wav
+```
+
+With no `--instrument` override, each modulation demonstration selects its matching reference instrument. `random-steps` uses fixed per-module seeds and repeats exactly after engine reset. The evolving-pad demo sustains a four-note chord for 16 seconds so the slow phase and filter movement can emerge.
+
 Other workloads are `polyphonic`, `instrument-switch`, `ui-pressure` and `saturation`. Paced workloads run for 60 seconds by default and repeat their fixed event schedule; `--seconds` accepts 60 through 3,600. Saturation is an immediate bounded-queue recovery check. Reports print a human summary and JSON; `--json-output` saves the JSON report. These workloads simulate callback cadence and do not replace physical audio validation. See [the M2.4 measurement notes](../dsp/rust-m2.4.md) for boundaries, baseline results and acceptance steps.
+
+For M2.5 Velvet Circuit II measurements and the physical validation commands still required, see [the modulation results](../dsp/rust-m2.5.md).

@@ -1,6 +1,6 @@
 # Architecture
 
-Status: Core-first Rust migration, M1.R.
+Status: Core-first Rust engine with typed modular graph foundation, M2.1.
 
 ## 1. Architectural intent
 
@@ -38,7 +38,7 @@ Responsibilities include:
 - Oscillator and envelope state.
 - Voice management.
 - Sample-time event processing.
-- Future graph execution.
+- Typed graph compilation and execution.
 - Future transport and sequencing.
 
 The engine accepts validated definitions and events and renders audio into caller-provided buffers.
@@ -99,7 +99,7 @@ Tracks may reference the same instrument definition without implicitly sharing m
 
 Explicit notes, internal sequencing, generative behaviours and cross-track interactions can coexist.
 
-## 4. Future modular synthesis
+## 4. Modular graph execution (M2.1)
 
 The modular engine is based on five conceptual abstractions:
 
@@ -113,23 +113,13 @@ The modular engine is based on five conceptual abstractions:
 
 Ports distinguish audio, control and musical events.
 
-Compound modules encapsulate graphs behind explicit ports and exposed parameters or macros.
+M2.1 implements seven module types: NoteInput, Oscillator, ADSR, Constant, Mixer, Amplifier and Output. The compiler validates module parameters, typed ports, connection direction, required inputs, voice lifecycle and resource limits. It resolves connections into an immutable execution plan with deterministic topological ordering and rejects cycles.
 
-Compound modules may contain other compound modules.
+Each of the 32 voices owns an independent, preallocated instance of the same compiled graph. Execution is sample-by-sample in topological order, with module values stored in per-instance arrays. Module parameters can be updated at sample timestamps without rebuilding the graph. Note events target each voice's lifecycle ADSR. Baseline preset graphs and the Baseline, Twin and Foundation references all use this executor.
 
-Execution scopes distinguish per-voice, shared instrument and song-level state.
+The compiled graph and engine are prepared before playback. The render path follows resolved module indices and preallocated storage; it does not parse names, allocate buffers, or walk the original connection list. Module and connection limits, parameter update limits, event ordering, voice transitions and resource estimates are documented in [modular graph notes](dsp/modular-graph.md).
 
-Internal sequencers may have independent cycle lengths and explicit clock, reset and triggering policies.
-
-Cross-track routing may carry audio, modulation and musical events.
-
-Processing order is derived from dependencies rather than track display order.
-
-Feedback requires explicit delay semantics.
-
-Graph execution will be specified in M2.
-
-Do not implement speculative graph abstractions during M1.R.
+Compound modules, shared instrument execution, internal sequencers, cross-track routing, feedback and dynamic graph replacement remain future work. Graph serialization and editing are explicitly outside M2.1.
 
 ## 5. Runtime ownership
 
@@ -143,7 +133,7 @@ Owns:
 - Analysis.
 - CLI or future UI state.
 - Device lifecycle.
-- Future graph preparation.
+- Graph compilation and runtime preparation.
 
 This domain may allocate memory and perform I/O.
 
@@ -156,7 +146,7 @@ Owns:
 - Sample clock.
 - Event execution.
 - Rendering buffers.
-- Future executable DSP graphs.
+- Prepared graph instances and sample-time event execution.
 
 This domain performs bounded work and must not allocate, deallocate, block, log or perform I/O during rendering.
 

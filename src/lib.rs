@@ -1,4 +1,5 @@
 //! Deterministic musical engine, independent of devices and presentation.
+pub mod graph;
 use rustfft::{FftPlanner, num_complex::Complex};
 use serde::{Deserialize, Serialize};
 pub const VOICES: usize = 32;
@@ -82,358 +83,57 @@ impl Preset {
         Ok(())
     }
 }
-#[derive(Clone, Copy, Debug)]
-enum Stage {
-    Idle,
-    Attack,
-    Decay,
-    Sustain,
-    Release,
-}
-#[derive(Clone, Copy, Debug)]
-struct Env {
-    level: f32,
-    stage: Stage,
-    release_start: f32,
-}
-impl Default for Env {
-    fn default() -> Self {
-        Self {
-            level: 0.,
-            stage: Stage::Idle,
-            release_start: 0.,
-        }
-    }
-}
-impl Env {
-    fn on(&mut self) {
-        self.level = 0.;
-        self.stage = Stage::Attack
-    }
-    fn off(&mut self) {
-        if !matches!(self.stage, Stage::Idle | Stage::Release) {
-            self.release_start = self.level;
-            self.stage = Stage::Release
-        }
-    }
-    fn tick(&mut self, p: &Preset, sr: f32) -> f32 {
-        match self.stage {
-            Stage::Idle => {}
-            Stage::Attack => {
-                if p.attack == 0. {
-                    self.level = 1.;
-                    self.stage = Stage::Decay
-                } else {
-                    self.level += 1. / (sr * p.attack);
-                    if self.level >= 1. {
-                        self.level = 1.;
-                        self.stage = Stage::Decay
-                    }
-                }
-            }
-            Stage::Decay => {
-                if p.decay == 0. {
-                    self.level = p.sustain;
-                    self.stage = Stage::Sustain
-                } else {
-                    self.level -= (1. - p.sustain) / (sr * p.decay);
-                    if self.level <= p.sustain {
-                        self.level = p.sustain;
-                        self.stage = Stage::Sustain
-                    }
-                }
-            }
-            Stage::Sustain => self.level = p.sustain,
-            Stage::Release => {
-                if p.release == 0. {
-                    self.level = 0.;
-                    self.stage = Stage::Idle
-                } else {
-                    self.level -= self.release_start / (sr * p.release);
-                    if self.level <= 0. {
-                        self.level = 0.;
-                        self.stage = Stage::Idle
-                    }
-                }
-            }
-        }
-        self.level
-    }
-}
-#[derive(Clone, Copy, Debug)]
-struct Voice {
-    phase: f64,
-    hz: f32,
-    target: f32,
-    note: i16,
-    held: bool,
-    age: u64,
-    gate: u64,
-    env: Env,
-    last: f32,
-    fade_from: f32,
-    fade: u32,
-}
-impl Default for Voice {
-    fn default() -> Self {
-        Self {
-            phase: 0.,
-            hz: 440.,
-            target: 440.,
-            note: -1,
-            held: false,
-            age: 0,
-            gate: u64::MAX,
-            env: Env::default(),
-            last: 0.,
-            fade_from: 0.,
-            fade: 0,
-        }
-    }
-}
-pub struct Engine {
-    pub sample_rate: f32,
-    pub preset: Preset,
-    voices: [Voice; VOICES],
-    clock: u64,
-    age: u64,
-    gain: f32,
-    pulse: f32,
-    peak: f32,
-    previous_wave: Wave,
-    wave_fade: u32,
-}
-impl Engine {
-    pub fn new(sample_rate: f32, preset: Preset) -> Result<Self, String> {
-        preset.validate()?;
-        if !sample_rate.is_finite() || sample_rate < 8000. {
-            return Err("invalid sample rate".into());
-        }
-        let initial_wave = preset.waveform;
-        Ok(Self {
-            sample_rate,
-            preset,
-            voices: [Voice::default(); VOICES],
-            clock: 0,
-            age: 0,
-            gain: 0.,
-            pulse: 0.5,
-            peak: 0.,
-            previous_wave: initial_wave,
-            wave_fade: 0,
-        })
-    }
-    pub fn note_frequency(&self, n: u8) -> f32 {
-        440. * 2f32.powf(
-            (n as f32 - 69. + self.preset.tuning_semitones as f32 + self.preset.fine_cents / 100.)
-                / 12.,
-        )
-    }
-    pub fn note_on(&mut self, n: u8, gate: Option<u64>) -> Result<(), String> {
-        if n > 127 {
-            return Err("MIDI note outside 0..127".into());
-        }
-        let ix = self
-            .voices
-            .iter()
-            .position(|v| v.note == n as i16 && v.held)
-            .or_else(|| {
-                self.voices
-                    .iter()
-                    .position(|v| matches!(v.env.stage, Stage::Idle))
-            })
-            .or_else(|| {
-                self.voices
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, v)| matches!(v.env.stage, Stage::Release))
-                    .min_by_key(|(i, v)| (v.age, *i))
-                    .map(|(i, _)| i)
-            })
-            .unwrap_or_else(|| {
-                self.voices
-                    .iter()
-                    .enumerate()
-                    .min_by_key(|(i, v)| (v.age, *i))
-                    .unwrap()
-                    .0
-            });
-        let hz = self.note_frequency(n);
-        let v = &mut self.voices[ix];
-        if v.note >= 0 {
-            v.fade_from = v.last;
-            v.fade = 64
-        }
-        v.note = n as i16;
-        v.held = true;
-        v.age = self.age;
-        self.age += 1;
-        v.target = hz;
-        v.gate = gate.map_or(u64::MAX, |g| self.clock + g);
-        v.env.on();
-        Ok(())
-    }
-    pub fn note_off(&mut self, n: u8) {
-        for v in &mut self.voices {
-            if v.note == n as i16 && v.held {
-                v.held = false;
-                v.gate = u64::MAX;
-                v.env.off()
-            }
-        }
-    }
-    pub fn panic(&mut self) {
-        for v in &mut self.voices {
-            v.held = false;
-            v.gate = u64::MAX;
-            v.env.off()
-        }
-    }
-    pub fn reset(&mut self) {
-        self.voices = [Voice::default(); VOICES];
-        self.clock = 0;
-        self.age = 0;
-        self.peak = 0.
-    }
-    pub fn active_voices(&self) -> usize {
-        self.voices
-            .iter()
-            .filter(|v| !matches!(v.env.stage, Stage::Idle))
-            .count()
-    }
-    pub fn peak(&self) -> f32 {
-        self.peak
-    }
-    pub fn sample_clock(&self) -> u64 {
-        self.clock
-    }
-    pub fn update(&mut self, p: Preset) -> Result<(), String> {
-        p.validate()?;
-        if p.waveform != self.preset.waveform {
-            self.previous_wave = self.preset.waveform;
-            self.wave_fade = (self.sample_rate * 0.005) as u32;
-        }
-        for voice in &mut self.voices {
-            if voice.note >= 0 {
-                voice.target = 440.0
-                    * 2.0_f32.powf(
-                        (voice.note as f32 - 69.0
-                            + p.tuning_semitones as f32
-                            + p.fine_cents / 100.0)
-                            / 12.0,
-                    );
-            }
-        }
-        self.preset = p;
-        Ok(())
-    }
-    pub fn render(&mut self, out: &mut [f32]) {
-        for frame in out.as_chunks_mut::<2>().0 {
-            let mut sum = 0.;
-            for v in &mut self.voices {
-                if v.gate != u64::MAX && self.clock >= v.gate {
-                    v.held = false;
-                    v.gate = u64::MAX;
-                    v.env.off()
-                }
-                if matches!(v.env.stage, Stage::Idle) {
-                    continue;
-                }
-                let env = v.env.tick(&self.preset, self.sample_rate);
-                let dt = (v.hz as f64 / self.sample_rate as f64).min(0.499);
-                let current = osc(
-                    v.phase,
-                    self.preset.waveform,
-                    self.preset.oscillator_mode,
-                    dt,
-                    self.pulse as f64,
-                );
-                let mut s = if self.wave_fade > 0 {
-                    let old = osc(
-                        v.phase,
-                        self.previous_wave,
-                        self.preset.oscillator_mode,
-                        dt,
-                        self.pulse as f64,
-                    );
-                    let progress =
-                        1.0 - self.wave_fade as f32 / (self.sample_rate * 0.005).max(1.0);
-                    old * (1.0 - progress) + current * progress
-                } else {
-                    current
-                };
-                v.phase = (v.phase + dt).rem_euclid(1.);
-                v.hz += (v.target - v.hz) * 0.002;
-                s *= env;
-                if v.fade > 0 {
-                    let t = 1. - v.fade as f32 / 64.;
-                    s = v.fade_from * (1. - t) + s * t;
-                    v.fade -= 1
-                }
-                v.last = s;
-                sum += s
-            }
-            self.gain += (self.preset.gain - self.gain) * 0.001;
-            self.pulse += (self.preset.pulse_width - self.pulse) * 0.001;
-            self.wave_fade = self.wave_fade.saturating_sub(1);
-            let y = (sum * (1. / (VOICES as f32).sqrt()) * self.gain).clamp(-0.95, 0.95);
-            self.peak = self.peak.max(y.abs());
-            frame[0] = y;
-            frame[1] = y;
-            self.clock += 1
-        }
-    }
-}
-fn blep(x: f64, dt: f64) -> f64 {
-    if x < dt {
-        let t = x / dt;
-        2. * t - t * t - 1.
-    } else if x > 1. - dt {
-        let t = (x - 1.) / dt;
-        t * t + 2. * t + 1.
-    } else {
-        0.
-    }
-}
-fn osc(p: f64, w: Wave, m: OscMode, dt: f64, pw: f64) -> f32 {
-    let s = match w {
-        Wave::Sine => (std::f64::consts::TAU * p).sin(),
-        Wave::Triangle => 1. - 4. * (p - 0.5).abs(),
-        Wave::Saw => {
-            let x = 2. * p - 1.;
-            if m == OscMode::Polyblep {
-                x - blep(p, dt)
-            } else {
-                x
-            }
-        }
-        Wave::Pulse => {
-            let x = if p < pw { 1. } else { -1. };
-            if m == OscMode::Polyblep {
-                x + blep(p, dt) - blep((p - pw).rem_euclid(1.), dt)
-            } else {
-                x
-            }
-        }
-    };
-    s as f32
-}
+pub mod dsp;
+pub use graph::GraphEngine as Engine;
 #[derive(Clone, Copy, Debug)]
 pub struct NoteEvent {
     pub sample: u64,
     pub note: u8,
     pub on: bool,
+    pub velocity: f32,
     pub gate_frames: u64,
 }
-pub fn render_events(e: &mut Engine, out: &mut [f32], events: &[NoteEvent], block: usize) {
+pub fn render_events(
+    e: &mut Engine,
+    out: &mut [f32],
+    events: &[NoteEvent],
+    block: usize,
+) -> Result<(), String> {
+    if !out.len().is_multiple_of(2) {
+        return Err("offline output must contain stereo frames".into());
+    }
+    if events.len() > 65_536 {
+        return Err("event list exceeds execution limit".into());
+    }
+    if events.windows(2).any(|w| w[0].sample > w[1].sample) {
+        return Err("events must be ordered by sample time".into());
+    }
+    if events.iter().any(|event| {
+        event.note > 127 || !event.velocity.is_finite() || !(0.0..=1.0).contains(&event.velocity)
+    }) {
+        return Err("invalid note event".into());
+    }
+    if events
+        .iter()
+        .any(|event| event.gate_frames > 0 && event.sample.checked_add(event.gate_frames).is_none())
+    {
+        return Err("note gate deadline overflow".into());
+    }
     let total = out.len() / 2;
     let mut pos = 0;
     let mut ix = 0;
     while pos < total {
-        while ix < events.len() && events[ix].sample <= e.clock {
+        while ix < events.len() && events[ix].sample < e.sample_clock() {
+            ix += 1;
+        }
+        while ix < events.len() && events[ix].sample == e.sample_clock() {
             let x = events[ix];
             if x.on {
-                let _ = e.note_on(x.note, (x.gate_frames > 0).then_some(x.gate_frames));
+                let _ = e.note_on_velocity(
+                    x.note,
+                    x.velocity,
+                    (x.gate_frames > 0).then_some(x.gate_frames),
+                );
             } else {
                 e.note_off(x.note)
             }
@@ -442,12 +142,15 @@ pub fn render_events(e: &mut Engine, out: &mut [f32], events: &[NoteEvent], bloc
         let n = (total - pos).min(block.max(1)).min(
             events
                 .get(ix)
-                .map_or(total - pos, |x| x.sample.saturating_sub(e.clock) as usize)
+                .map_or(total - pos, |x| {
+                    x.sample.saturating_sub(e.sample_clock()) as usize
+                })
                 .max(1),
         );
-        e.render(&mut out[pos * 2..(pos + n) * 2]);
+        e.render(&mut out[pos * 2..(pos + n) * 2])?;
         pos += n
     }
+    Ok(())
 }
 pub fn analyze(samples: &[f32], sr: f32) -> (f32, f32, f32) {
     let peak = samples.iter().fold(0f32, |a, x| a.max(x.abs()));
@@ -476,7 +179,7 @@ pub fn spectral_energy(w: Wave, m: OscMode, bin: usize, pw: f64) -> f64 {
     let hz = bin as f64 * 48000. / FFT_SIZE as f64;
     let mut p = 0.;
     for x in &mut d {
-        x.re = osc(p, w, m, hz / 48000., pw);
+        x.re = dsp::osc(p, w, m, hz / 48000., pw);
         p = (p + hz / 48000.).rem_euclid(1.)
     }
     for (i, x) in d.iter_mut().enumerate() {
@@ -508,7 +211,7 @@ mod tests {
         }
         assert_eq!(e.active_voices(), 32);
         let mut o = vec![0.; 512];
-        e.render(&mut o);
+        e.render(&mut o).unwrap();
         assert!(o.iter().all(|x| x.is_finite() && x.abs() <= 0.95));
         e.panic()
     }
@@ -536,11 +239,47 @@ mod tests {
         b.note_on(60, Some(500)).unwrap();
         let mut x = vec![0.; 2048];
         let mut y = vec![0.; 2048];
-        a.render(&mut x);
+        a.render(&mut x).unwrap();
         for c in y.chunks_mut(128) {
-            b.render(c)
+            b.render(c).unwrap()
         }
         assert_eq!(x, y)
+    }
+    #[test]
+    fn scheduled_event_render_is_partition_independent_and_validated() {
+        let events = [
+            NoteEvent {
+                sample: 0,
+                note: 60,
+                on: true,
+                velocity: 0.8,
+                gate_frames: 1200,
+            },
+            NoteEvent {
+                sample: 257,
+                note: 64,
+                on: true,
+                velocity: 1.0,
+                gate_frames: 800,
+            },
+        ];
+        let mut a = Engine::new(48000., Preset::default()).unwrap();
+        let mut b = Engine::new(48000., Preset::default()).unwrap();
+        let mut x = vec![0.0; 4096];
+        let mut y = vec![0.0; 4096];
+        render_events(&mut a, &mut x, &events, 256).unwrap();
+        for block in y.chunks_mut(256) {
+            render_events(&mut b, block, &events, 128).unwrap()
+        }
+        assert_eq!(x, y);
+        let invalid = [NoteEvent {
+            sample: 0,
+            note: 60,
+            on: true,
+            velocity: f32::NAN,
+            gate_frames: 0,
+        }];
+        assert!(render_events(&mut a, &mut [], &invalid, 64).is_err());
     }
     #[test]
     fn adsr_gate_and_panic() {
@@ -554,10 +293,10 @@ mod tests {
         let mut e = Engine::new(48000.0, p.clone()).unwrap();
         e.note_on(60, Some(8)).unwrap();
         let mut audio = [0.0; 20];
-        e.render(&mut audio);
-        assert!(e.voices.iter().all(|voice| !voice.held));
+        e.render(&mut audio).unwrap();
+        assert_eq!(e.held_voices(), 0);
         e.panic();
-        assert!(e.voices.iter().all(|voice| !voice.held));
+        assert_eq!(e.held_voices(), 0);
         p.sustain = f32::NAN;
         assert!(p.validate().is_err());
     }

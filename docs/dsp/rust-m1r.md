@@ -1,5 +1,7 @@
 # Rust M1.R engine and validation
 
+Historical M1.R snapshot. The outstanding findings and callback instrumentation described below were addressed for the modular runtime; see [M2.1 modular graph runtime](modular-graph.md) for current behavior and validation.
+
 ## Toolchain and dependencies
 
 The project pins Rust 1.100.1 in `rust-toolchain.toml`; Cargo.lock resolves compatible versions CPAL 0.16.0, Clap 4.6.10, RustFFT 6.4.1, Hound 3.5.1, Serde 1.0.230 and serde_json 1.0.157. The primary target is macOS ARM64. CPAL selects the default host/device. No terminal UI or M2 graph code is included. `rtrb` is not used: live notes and settings are initialized before stream start, and this milestone has no interactive producer requiring a queue. Panic is exposed directly by Engine; there is no control queue to saturate.

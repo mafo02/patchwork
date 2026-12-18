@@ -66,7 +66,7 @@ Each musical milestone should include reproducible demonstrations alongside auto
 
 The original Zig implementation completed M0 and M1 and is preserved under the Git tag `zig-m1`.
 
-The active milestone is M1.R, establishing the Rust musical engine foundation.
+M1.R established the Rust musical engine foundation. The active milestone is M2.1, adding typed modular instrument graphs.
 
 The original specifications and DSP notebook remain historical engineering records.
 
@@ -82,9 +82,9 @@ make spectral
 make stress
 ```
 
-The lightweight CLI supports `patchwork play --note A4 --wave saw`, chords with `--notes C4,E4,G4`, and demos. Render WAV without a device using `patchwork render --demo arpeggio --output arpeggio.wav` or `--demo oscillator-tour` for the six-part oscillator comparison. Other commands include `analyze`, `presets list`, `presets validate soft-sine`, `demos`, `bench`, `spectral` and `stress`. See `patchwork --help` and [M1.R DSP notes](docs/dsp/rust-m1r.md) for known live playback limitations.
+The lightweight CLI supports `patchwork play --note A4 --wave saw`, chords with `--notes C4,E4,G4`, graph selection and demonstrations. `patchwork instruments list` and `patchwork instruments inspect foundation` show the Baseline, Twin and Foundation graphs. Render WAV without a device using `patchwork render --demo graph-comparison --instrument twin --output twin.wav`; other demonstrations cover oscillator behaviour, detuning, sub-oscillation and scheduled parameter movement. Other commands include `analyze`, `presets`, `demos`, `bench`, `spectral` and `stress`. See `patchwork --help`, [M2.1 modular graph notes](docs/dsp/modular-graph.md) and [M1.R DSP notes](docs/dsp/rust-m1r.md).
 
-The library in `src/lib.rs` exposes the engine, validated presets, timed note events and block renderer without audio device or filesystem dependencies. Live output uses CPAL; start at low system volume. The ten-minute `make stress` workload requires a physical CoreAudio device.
+The library exposes typed graph definitions, deterministic compilation, preallocated polyphonic execution, validated presets, timed note events and block rendering without audio device or filesystem dependencies. Live output uses CPAL; start at low system volume. The ten-minute `make stress` workload requires a physical CoreAudio device. The current environment reports no CoreAudio devices, so physical audio acceptance remains outstanding.
 
 ## Roadmap
 
@@ -106,7 +106,8 @@ The roadmap is provisional. Each milestone receives a separate implementation sp
 
 - [Architecture](docs/architecture.md)
 - [Agent guidelines](AGENTS.md)
-- [Active milestone](docs/milestones/M1.R.md)
+- [Active milestone](docs/milestones/M2.1.md)
+- [M2.1 modular graph notes](docs/dsp/modular-graph.md)
 - [Rust M1.R DSP and validation](docs/dsp/rust-m1r.md)
 - [Original M1 specification](docs/milestones/M1.md)
 - [Historical DSP notebook](docs/dsp/README.md)

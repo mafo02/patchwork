@@ -70,6 +70,22 @@ The active milestone is M1.R, establishing the Rust musical engine foundation.
 
 The original specifications and DSP notebook remain historical engineering records.
 
+Build prerequisites are Rust 1.100.1 (pinned in `rust-toolchain.toml`), Cargo, `make`, and macOS command line tools required by CPAL. Cargo.lock pins resolved dependency versions.
+
+```sh
+make build
+make test
+make run
+make offline
+make bench
+make spectral
+make stress
+```
+
+The lightweight CLI supports `patchwork play --note A4 --wave saw`, chords with `--notes C4,E4,G4`, and demos. Render WAV without a device using `patchwork render --demo arpeggio --output arpeggio.wav` or `--demo oscillator-tour` for the six-part oscillator comparison. Other commands include `analyze`, `presets list`, `presets validate soft-sine`, `demos`, `bench`, `spectral` and `stress`. See `patchwork --help` and [M1.R DSP notes](docs/dsp/rust-m1r.md) for known live playback limitations.
+
+The library in `src/lib.rs` exposes the engine, validated presets, timed note events and block renderer without audio device or filesystem dependencies. Live output uses CPAL; start at low system volume. The ten-minute `make stress` workload requires a physical CoreAudio device.
+
 ## Roadmap
 
 | Milestone | Objective |
@@ -91,6 +107,7 @@ The roadmap is provisional. Each milestone receives a separate implementation sp
 - [Architecture](docs/architecture.md)
 - [Agent guidelines](AGENTS.md)
 - [Active milestone](docs/milestones/M1.R.md)
+- [Rust M1.R DSP and validation](docs/dsp/rust-m1r.md)
 - [Original M1 specification](docs/milestones/M1.md)
 - [Historical DSP notebook](docs/dsp/README.md)
 

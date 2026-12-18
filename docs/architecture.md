@@ -1,6 +1,6 @@
 # Architecture
 
-Status: Core-first Rust engine with typed modular graph foundation, M2.1.
+Status: Core-first Rust engine with typed modular graph and subtractive synthesis, M2.2.
 
 ## 1. Architectural intent
 
@@ -99,7 +99,7 @@ Tracks may reference the same instrument definition without implicitly sharing m
 
 Explicit notes, internal sequencing, generative behaviours and cross-track interactions can coexist.
 
-## 4. Modular graph execution (M2.1)
+## 4. Modular graph execution (M2.1–M2.2)
 
 The modular engine is based on five conceptual abstractions:
 
@@ -113,11 +113,11 @@ The modular engine is based on five conceptual abstractions:
 
 Ports distinguish audio, control and musical events.
 
-M2.1 implements seven module types: NoteInput, Oscillator, ADSR, Constant, Mixer, Amplifier and Output. The compiler validates module parameters, typed ports, connection direction, required inputs, voice lifecycle and resource limits. It resolves connections into an immutable execution plan with deterministic topological ordering and rejects cycles.
+The graph catalogue has eleven module types: NoteInput, Oscillator, ADSR, Constant, Mixer, Amplifier, Output, Noise, Multimode Filter, Control Scale and Control Mixer. The compiler validates module parameters, typed ports, connection direction, required inputs, voice lifecycle and resource limits. It resolves connections into an immutable execution plan with deterministic topological ordering and rejects cycles.
 
-Each of the 32 voices owns an independent, preallocated instance of the same compiled graph. Execution is sample-by-sample in topological order, with module values stored in per-instance arrays. Module parameters can be updated at sample timestamps without rebuilding the graph. Note events target each voice's lifecycle ADSR. Baseline preset graphs and the Baseline, Twin and Foundation references all use this executor.
+Each of the 32 voices owns an independent, preallocated instance of the same compiled graph, including separate oscillator, noise, filter and envelope state. Execution is sample-by-sample in topological order, with module values stored in per-instance arrays. Module parameters can be updated at sample timestamps without rebuilding the graph. Note events target each voice's lifecycle ADSR; additional envelopes receive note events through their connections. Baseline presets and all seven reference instruments use this executor.
 
-The compiled graph and engine are prepared before playback. The render path follows resolved module indices and preallocated storage; it does not parse names, allocate buffers, or walk the original connection list. Module and connection limits, parameter update limits, event ordering, voice transitions and resource estimates are documented in [modular graph notes](dsp/modular-graph.md).
+The compiled graph and engine are prepared before playback. The render path follows resolved module indices and preallocated storage; it does not parse names, allocate buffers, or walk the original connection list. Summed voices use calibrated instrument output gain without active-voice normalization; master gain follows the polyphonic sum. A final ceiling limiter reports clipping, while cumulative output statistics measure RMS, peak, internal and polyphonic levels. Filter parameters use a native TPT state-variable filter. Limits, gain calibration, DSP mathematics and resource costs are documented in [M2.1 graph notes](dsp/modular-graph.md) and [M2.2 DSP notes](dsp/m2.2.md).
 
 Compound modules, shared instrument execution, internal sequencers, cross-track routing, feedback and dynamic graph replacement remain future work. Graph serialization and editing are explicitly outside M2.1.
 

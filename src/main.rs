@@ -1,15 +1,33 @@
 use clap::{Parser, Subcommand};
 use patchwork::{
     Engine, FFT_SIZE, NoteEvent, OscMode, Preset, Wave, analyze,
-    graph::{ParameterUpdate, reference_instruments},
+    dsp::{filter::TptSvf, noise::WhiteNoise},
+    graph::{
+        FilterMode, ParameterUpdate, cutoff_sweep_graph, filter_tour_graph, reference_instruments,
+    },
     render_events,
 };
+fn measure_filter_response(mode: FilterMode, input_hz: f32, cutoff_hz: f32, q: f32) -> f32 {
+    let sample_rate = 48_000.0;
+    let mut filter = TptSvf::default();
+    let mut input_energy = 0.0_f64;
+    let mut output_energy = 0.0_f64;
+    for frame in 0..sample_rate as usize {
+        let input = (std::f32::consts::TAU * input_hz * frame as f32 / sample_rate).sin();
+        let output = filter.process(input, cutoff_hz, q, sample_rate, mode);
+        if frame > 4096 {
+            input_energy += (input as f64).powi(2);
+            output_energy += (output as f64).powi(2);
+        }
+    }
+    (output_energy / input_energy).sqrt() as f32
+}
 use std::{
     fs,
     path::PathBuf,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -21,7 +39,39 @@ struct CallbackMetrics {
     max_frames: AtomicU64,
     max_duration: AtomicU64,
     errors: AtomicU64,
+    output_peak: AtomicU32,
+    pre_protection_peak: AtomicU32,
+    instrument_output_peak: AtomicU32,
+    polyphonic_peak: AtomicU32,
+    voice_graph_peak: AtomicU32,
+    rms_sum: AtomicU64,
+    output_samples: AtomicU64,
+    clipping_samples: AtomicU64,
+    nonfinite_samples: AtomicU64,
     histogram: [AtomicU64; 1002],
+}
+fn dbfs(amplitude: f32) -> f32 {
+    if amplitude <= 0.0 {
+        f32::NEG_INFINITY
+    } else {
+        20.0 * amplitude.log10()
+    }
+}
+fn print_output_statistics(label: &str, stats: patchwork::graph::OutputStatistics) {
+    println!(
+        "{label}: samples={} peak={:.5} ({:.2} dBFS) RMS={:.5} ({:.2} dBFS) voice_peak={:.5} instrument_voice_peak={:.5} polyphonic_peak={:.5} pre_protection_peak={:.5} clipped_samples={} nonfinite_samples={}",
+        stats.samples,
+        stats.peak,
+        stats.peak_dbfs,
+        stats.rms,
+        stats.rms_dbfs,
+        stats.voice_graph_peak,
+        stats.instrument_output_peak,
+        stats.polyphonic_peak,
+        stats.pre_protection_peak,
+        stats.clipping_samples,
+        stats.nonfinite_samples
+    );
 }
 impl CallbackMetrics {
     fn new() -> Self {
@@ -33,6 +83,15 @@ impl CallbackMetrics {
             max_frames: AtomicU64::new(0),
             max_duration: AtomicU64::new(0),
             errors: AtomicU64::new(0),
+            output_peak: AtomicU32::new(0),
+            pre_protection_peak: AtomicU32::new(0),
+            instrument_output_peak: AtomicU32::new(0),
+            polyphonic_peak: AtomicU32::new(0),
+            voice_graph_peak: AtomicU32::new(0),
+            rms_sum: AtomicU64::new(0),
+            output_samples: AtomicU64::new(0),
+            clipping_samples: AtomicU64::new(0),
+            nonfinite_samples: AtomicU64::new(0),
             histogram: std::array::from_fn(|_| AtomicU64::new(0)),
         }
     }
@@ -60,6 +119,35 @@ impl CallbackMetrics {
         }
         0
     }
+    fn record_output(&self, output: &[f32], engine: &Engine) {
+        let mut sum = 0.0_f64;
+        let mut peak = 0.0_f32;
+        for &sample in output {
+            if sample.is_finite() {
+                peak = peak.max(sample.abs());
+                sum += (sample as f64) * (sample as f64);
+            }
+        }
+        self.output_peak
+            .fetch_max(peak.to_bits(), Ordering::Relaxed);
+        self.rms_sum
+            .fetch_add((sum * 1_000_000_000.0) as u64, Ordering::Relaxed);
+        self.output_samples
+            .fetch_add(output.len() as u64, Ordering::Relaxed);
+        let stats = engine.output_statistics();
+        self.pre_protection_peak
+            .store(stats.pre_protection_peak.to_bits(), Ordering::Relaxed);
+        self.instrument_output_peak
+            .store(stats.instrument_output_peak.to_bits(), Ordering::Relaxed);
+        self.polyphonic_peak
+            .store(stats.polyphonic_peak.to_bits(), Ordering::Relaxed);
+        self.voice_graph_peak
+            .store(stats.voice_graph_peak.to_bits(), Ordering::Relaxed);
+        self.clipping_samples
+            .store(stats.clipping_samples, Ordering::Relaxed);
+        self.nonfinite_samples
+            .store(stats.nonfinite_samples, Ordering::Relaxed);
+    }
 }
 #[derive(Parser)]
 #[command(name = "patchwork", version, about = "Core-first musical engine")]
@@ -80,6 +168,8 @@ enum Command {
         preset: Option<String>,
         #[arg(long, default_value = "baseline")]
         instrument: String,
+        #[arg(long, default_value_t = 1.0)]
+        volume: f32,
         #[arg(long)]
         wave: Option<String>,
         #[arg(long, default_value_t = 1.5)]
@@ -98,6 +188,8 @@ enum Command {
         preset: Option<String>,
         #[arg(long, default_value = "baseline")]
         instrument: String,
+        #[arg(long, default_value_t = 1.0)]
+        volume: f32,
         #[arg(long)]
         wave: Option<String>,
         #[arg(long)]
@@ -146,19 +238,31 @@ enum InstrumentCommand {
     List,
     Inspect { name: String },
 }
-fn make_engine(sr: u32, preset: Preset, instrument: &str) -> Result<Engine, String> {
-    if instrument == "baseline" {
-        return Engine::new(sr as f32, preset);
-    }
-    let graphs = reference_instruments(&preset);
-    let (_, graph) = graphs
-        .into_iter()
-        .find(|(name, _)| *name == instrument)
-        .ok_or_else(|| {
-            format!("unknown instrument {instrument}; choose baseline, twin or foundation")
-        })?;
+fn make_engine(
+    sr: u32,
+    preset: Preset,
+    instrument: &str,
+    volume: f32,
+    demo_name: Option<&str>,
+) -> Result<Engine, String> {
+    preset.validate()?;
+    let graph = if demo_name == Some("filter-tour") {
+        filter_tour_graph()
+    } else if demo_name == Some("cutoff-sweep") {
+        cutoff_sweep_graph(&preset, 0.8)
+    } else if demo_name == Some("cutoff-sweep-resonant") {
+        cutoff_sweep_graph(&preset, 5.0)
+    } else if instrument == "baseline" {
+        patchwork::graph::baseline_graph(&preset)
+    } else {
+        reference_instruments(&preset)
+            .into_iter()
+            .find(|(name, _)| *name == instrument)
+            .ok_or_else(|| format!("unknown instrument {instrument}; see `instruments list`"))?
+            .1
+    };
     let compiled = graph.compile().map_err(|e| e.to_string())?;
-    Engine::from_graph(sr as f32, compiled, 1.0)
+    Engine::from_graph(sr as f32, compiled, volume)
 }
 fn schedule_demo_parameters(
     engine: &mut Engine,
@@ -167,6 +271,26 @@ fn schedule_demo_parameters(
     instrument: &str,
 ) -> Result<(), String> {
     match demo_name {
+        Some("filter-tour") => {
+            for (second, off, on) in [(2, 0, 1), (4, 1, 2), (6, 2, 3)] {
+                engine.schedule_parameter(
+                    sr as u64 * second,
+                    "tour-mix",
+                    ParameterUpdate::MixerGain {
+                        input: off,
+                        value: 0.0,
+                    },
+                )?;
+                engine.schedule_parameter(
+                    sr as u64 * second,
+                    "tour-mix",
+                    ParameterUpdate::MixerGain {
+                        input: on,
+                        value: 1.0,
+                    },
+                )?;
+            }
+        }
         Some("parameter-movement") => {
             let (detune_module, level_module, level_update) = match instrument {
                 "baseline" => ("osc", "amp", ParameterUpdate::AmplifierGain(0.08)),
@@ -227,25 +351,55 @@ fn schedule_demo_parameters(
         _ => {}
     }
     if demo_name == Some("stress") {
-        let (detune_module, level_module, level_input) = match instrument {
-            "baseline" => ("osc", "amp", None),
-            "twin" => ("b", "mix", Some(1)),
-            "foundation" => ("b", "mix", Some(2)),
-            _ => return Err(format!("unknown instrument {instrument}")),
-        };
         for beat in 1..=150 {
-            engine.schedule_parameter(
-                beat * sr as u64 * 4,
-                detune_module,
-                ParameterUpdate::FineCents(if beat % 2 == 0 { 7.0 } else { 14.0 }),
-            )?;
+            let movement = if beat % 2 == 0 { 7.0 } else { 14.0 };
+            let (module, update) = match instrument {
+                "baseline" => ("osc", ParameterUpdate::FineCents(movement)),
+                "twin" | "foundation" | "velvet-circuit" => {
+                    ("b", ParameterUpdate::FineCents(movement))
+                }
+                "deep-current" => ("saw", ParameterUpdate::FineCents(movement)),
+                "acid-wire" => ("osc", ParameterUpdate::FineCents(movement)),
+                "dust" => (
+                    "noise",
+                    ParameterUpdate::NoiseAmplitude(if beat % 2 == 0 { 0.75 } else { 1.0 }),
+                ),
+                _ => return Err(format!("unknown instrument {instrument}")),
+            };
+            engine.schedule_parameter(beat * sr as u64 * 4, module, update)?;
             if beat % 2 == 0 {
                 let gain = if beat % 4 == 0 { 0.65 } else { 0.35 };
-                let update = level_input
-                    .map_or(ParameterUpdate::AmplifierGain(gain * 0.16), |input| {
-                        ParameterUpdate::MixerGain { input, value: gain }
-                    });
-                engine.schedule_parameter(beat * sr as u64 * 4, level_module, update)?;
+                let (module, update) = match instrument {
+                    "baseline" => ("amp", ParameterUpdate::AmplifierGain(gain * 0.16)),
+                    "twin" | "velvet-circuit" => (
+                        "mix",
+                        ParameterUpdate::MixerGain {
+                            input: 1,
+                            value: gain,
+                        },
+                    ),
+                    "foundation" => (
+                        "mix",
+                        ParameterUpdate::MixerGain {
+                            input: 2,
+                            value: gain,
+                        },
+                    ),
+                    "deep-current" => (
+                        "mix",
+                        ParameterUpdate::MixerGain {
+                            input: 0,
+                            value: gain,
+                        },
+                    ),
+                    "acid-wire" => ("filter", ParameterUpdate::FilterResonance(gain * 8.0)),
+                    "dust" => (
+                        "filter",
+                        ParameterUpdate::FilterCutoff(4200.0 + gain * 2000.0),
+                    ),
+                    _ => return Err(format!("unknown instrument {instrument}")),
+                };
+                engine.schedule_parameter(beat * sr as u64 * 4, module, update)?;
             }
         }
     }
@@ -380,16 +534,32 @@ fn demo(name: &str, sr: u32) -> Result<(Vec<NoteEvent>, f32), String> {
         "detuning" => vec![NoteEvent{sample:0,note:57,on:true,velocity:1.0,gate_frames:sr as u64*4}],
         "sub-oscillator" => [36,43,48,43].iter().enumerate().map(|(i,&note)|NoteEvent{sample:i as u64*beat*2,note,on:true,velocity:1.0,gate_frames:beat*3}).collect(),
         "oscillator-tour" => [(0,69),(2,69),(4,69),(6,69),(8,93)].iter().map(|(seconds,note)|NoteEvent{sample:*seconds as u64*sr as u64,note:*note,on:true,velocity:1.0,gate_frames:sr as u64*2}).collect(),
-        _ => return Err("demos: oscillator-tour, arpeggio, polyphony, graph-comparison, detuning, sub-oscillator, parameter-movement".into()),
+        "bass-phrase" => [(0,36,320),(1,36,180),(2,43,360),(4,38,220),(5,33,420),(7,36,300),(8,31,650),(11,36,500)].iter().map(|(step,note,gate)|NoteEvent{sample:*step as u64*beat,note:*note,on:true,velocity:1.0,gate_frames:sr as u64**gate/1000}).collect(),
+        "pad-progression" => {
+            let mut phrase = Vec::new();
+            for (bar, chord) in [(0,[48,55,60,64]),(1,[45,52,57,60]),(2,[41,48,53,57]),(3,[43,50,55,59])] {
+                for note in chord { phrase.push(NoteEvent{sample:bar as u64*sr as u64*2,note,on:true,velocity:0.82,gate_frames:sr as u64*3}); }
+            }
+            phrase
+        }
+        "resonant-lead" => [(0,57,420),(1,60,220),(2,64,360),(3,67,180),(4,69,520),(6,67,220),(7,64,460),(9,60,700)].iter().map(|(step,note,gate)|NoteEvent{sample:*step as u64*beat,note:*note,on:true,velocity:1.0,gate_frames:sr as u64**gate/1000}).collect(),
+        "noise-percussion" => (0..24).filter(|step| ![3,7,11,15,19].contains(step)).map(|step|NoteEvent{sample:step as u64*sr as u64/4,note:60,on:true,velocity:1.0,gate_frames:sr as u64/12}).collect(),
+        "filter-tour" => [0,2,4,6].iter().map(|second|NoteEvent{sample:*second as u64*sr as u64,note:57,on:true,velocity:1.0,gate_frames:sr as u64*9/5}).collect(),
+        "cutoff-sweep" | "cutoff-sweep-resonant" => vec![NoteEvent{sample:0,note:45,on:true,velocity:1.0,gate_frames:sr as u64*7}],
+        _ => return Err("demos: oscillator-tour, arpeggio, polyphony, graph-comparison, detuning, sub-oscillator, parameter-movement, filter-tour, cutoff-sweep, cutoff-sweep-resonant, bass-phrase, pad-progression, resonant-lead, noise-percussion".into()),
     };
     Ok((
         events,
-        if name == "arpeggio" {
-            5.
-        } else if name == "oscillator-tour" {
-            12.
-        } else {
-            8.
+        match name {
+            "arpeggio" => 5.,
+            "oscillator-tour" => 12.,
+            "bass-phrase" => 6.5,
+            "pad-progression" => 11.,
+            "resonant-lead" => 6.0,
+            "noise-percussion" => 6.0,
+            "filter-tour" => 8.0,
+            "cutoff-sweep" | "cutoff-sweep-resonant" => 8.0,
+            _ => 8.,
         },
     ))
 }
@@ -434,20 +604,25 @@ fn material(
         3.,
     ))
 }
+struct RenderConfig<'a> {
+    instrument: &'a str,
+    volume: f32,
+    demo_name: Option<&'a str>,
+}
 fn render(
     path: &PathBuf,
     sr: u32,
     seconds: f32,
     events: &[NoteEvent],
     p: Preset,
-    instrument: &str,
-    demo_name: Option<&str>,
+    config: RenderConfig<'_>,
 ) -> Result<(), String> {
     p.validate()?;
-    let mut e = make_engine(sr, p, instrument)?;
-    schedule_demo_parameters(&mut e, demo_name, sr, instrument)?;
+    let mut e = make_engine(sr, p, config.instrument, config.volume, config.demo_name)?;
+    schedule_demo_parameters(&mut e, config.demo_name, sr, config.instrument)?;
     let mut data = vec![0f32; (seconds * sr as f32) as usize * 2];
     render_events(&mut e, &mut data, events, 256)?;
+    print_output_statistics("WAV render", e.output_statistics());
     let spec = hound::WavSpec {
         channels: 2,
         sample_rate: sr,
@@ -467,9 +642,13 @@ fn play(
     seconds: f32,
     p: Preset,
     instrument: &str,
+    volume: f32,
     demo_name: Option<&str>,
 ) -> Result<(), String> {
     validate_events(&events)?;
+    if !volume.is_finite() || !(0.0..=1.0).contains(&volume) {
+        return Err("master volume must be finite and in 0..=1".into());
+    }
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     let host = cpal::default_host();
     let device = host
@@ -484,7 +663,7 @@ fn play(
             config.sample_format()
         ));
     }
-    let mut engine = make_engine(rate, p, instrument)?;
+    let mut engine = make_engine(rate, p, instrument, volume, demo_name)?;
     schedule_demo_parameters(&mut engine, demo_name, rate, instrument)?;
     let mut event_index = 0usize;
     let metrics = Arc::new(CallbackMetrics::new());
@@ -526,6 +705,7 @@ fn play(
                     }
                     written += count;
                 }
+                callback_metrics.record_output(out, &engine);
                 callback_metrics.record(
                     start.elapsed().as_nanos().min(u64::MAX as u128) as u64,
                     frames as u64,
@@ -548,6 +728,13 @@ fn play(
     drop(stream);
     let elapsed = session_start.elapsed().as_secs_f64();
     let calls = metrics.calls.load(Ordering::Relaxed);
+    let output_samples = metrics.output_samples.load(Ordering::Relaxed);
+    let rms = if output_samples == 0 {
+        0.0
+    } else {
+        (metrics.rms_sum.load(Ordering::Relaxed) as f64 / 1_000_000_000.0 / output_samples as f64)
+            .sqrt() as f32
+    };
     println!(
         "Session: {:.2}s, callbacks={calls}, frames min/avg/max={}/{}/{} p50/p99/max={}us/{}us/{}us overruns={} device_errors={} event_drops=0",
         elapsed,
@@ -564,13 +751,25 @@ fn play(
         metrics.overruns.load(Ordering::Relaxed),
         metrics.errors.load(Ordering::Relaxed)
     );
+    println!(
+        "Output: volume={volume:.3} peak={:.5} ({:.2} dBFS) RMS={rms:.5} ({:.2} dBFS) voice_peak={:.5} instrument_voice_peak={:.5} polyphonic_peak={:.5} pre_protection_peak={:.5} clipped_samples={} nonfinite_samples={}",
+        f32::from_bits(metrics.output_peak.load(Ordering::Relaxed)),
+        dbfs(f32::from_bits(metrics.output_peak.load(Ordering::Relaxed))),
+        dbfs(rms),
+        f32::from_bits(metrics.voice_graph_peak.load(Ordering::Relaxed)),
+        f32::from_bits(metrics.instrument_output_peak.load(Ordering::Relaxed)),
+        f32::from_bits(metrics.polyphonic_peak.load(Ordering::Relaxed)),
+        f32::from_bits(metrics.pre_protection_peak.load(Ordering::Relaxed)),
+        metrics.clipping_samples.load(Ordering::Relaxed),
+        metrics.nonfinite_samples.load(Ordering::Relaxed),
+    );
     Ok(())
 }
 fn run() -> Result<(), String> {
     match Cli::parse().cmd {
         Command::Demos => {
             println!(
-                "oscillator-tour\narpeggio\npolyphony\ngraph-comparison\ndetuning\nsub-oscillator\nparameter-movement"
+                "oscillator-tour\narpeggio\npolyphony\ngraph-comparison\ndetuning\nsub-oscillator\nparameter-movement\nfilter-tour\ncutoff-sweep\ncutoff-sweep-resonant\nbass-phrase\npad-progression\nresonant-lead\nnoise-percussion"
             );
             Ok(())
         }
@@ -593,7 +792,9 @@ fn run() -> Result<(), String> {
         Command::Instruments {
             cmd: InstrumentCommand::List,
         } => {
-            println!("baseline\ntwin\nfoundation");
+            for (name, _) in reference_instruments(&Preset::default()) {
+                println!("{name}");
+            }
             Ok(())
         }
         Command::Instruments {
@@ -605,7 +806,10 @@ fn run() -> Result<(), String> {
                 .find(|(candidate, _)| *candidate == name)
                 .ok_or_else(|| format!("unknown instrument {name}"))?;
             let compiled = definition.compile().map_err(|e| e.to_string())?;
-            println!("instrument: {name}\nmodules:");
+            println!(
+                "instrument: {name}\ninstrument output gain: {:.3}\nmodules:",
+                compiled.instrument_gain()
+            );
             for module in compiled.modules() {
                 println!("  {}: {:?}", module.id, module.kind);
             }
@@ -639,6 +843,7 @@ fn run() -> Result<(), String> {
             demo: d,
             preset,
             instrument,
+            volume,
             wave: w,
             output,
             sample_rate,
@@ -660,8 +865,11 @@ fn run() -> Result<(), String> {
                 render_seconds,
                 &ev,
                 p,
-                &instrument,
-                d.as_deref(),
+                RenderConfig {
+                    instrument: &instrument,
+                    volume,
+                    demo_name: d.as_deref(),
+                },
             )?;
             println!("Wrote {}", output.display());
             Ok(())
@@ -672,6 +880,7 @@ fn run() -> Result<(), String> {
             demo: d,
             preset,
             instrument,
+            volume,
             wave: w,
             seconds,
             gate_ms,
@@ -687,7 +896,15 @@ fn run() -> Result<(), String> {
             if let Some(w) = w {
                 let mut p = p0;
                 p.waveform = wave(&w)?;
-                play(sr, ev, playback_seconds, p, &instrument, d.as_deref())
+                play(
+                    sr,
+                    ev,
+                    playback_seconds,
+                    p,
+                    &instrument,
+                    volume,
+                    d.as_deref(),
+                )
             } else {
                 play(
                     sr,
@@ -695,6 +912,7 @@ fn run() -> Result<(), String> {
                     playback_seconds,
                     p0,
                     &instrument,
+                    volume,
                     d.as_deref(),
                 )
             }
@@ -715,7 +933,7 @@ fn run() -> Result<(), String> {
                 velocity: 1.0,
                 gate_frames: 0,
             }];
-            let mut e = make_engine(48000, p, &instrument)?;
+            let mut e = make_engine(48000, p, &instrument, 1.0, None)?;
             let mut x = vec![0.; FFT_SIZE * 2];
             render_events(&mut e, &mut x, &ev, 256)?;
             let mono: Vec<f32> = x.as_chunks::<2>().0.iter().map(|frame| frame[0]).collect();
@@ -731,8 +949,8 @@ fn run() -> Result<(), String> {
                 gain: 0.16,
                 ..Preset::default()
             };
-            let definition = if instrument == "baseline" {
-                patchwork::graph::baseline_graph(&p)
+            let definition = if instrument == "filter-sweep" {
+                cutoff_sweep_graph(&p, 0.8)
             } else {
                 reference_instruments(&p)
                     .into_iter()
@@ -757,6 +975,7 @@ fn run() -> Result<(), String> {
                 e.render(&mut b)?
             }
             let t = start.elapsed().as_secs_f64();
+            print_output_statistics("Benchmark output", e.output_statistics());
             println!(
                 "instrument={instrument} modules/voice={modules} memory_32voices={memory}B compile={compile_time:.6}s prepare={prepare_time:.6}s render_10s={t:.6}s throughput={:.2}x",
                 10. / t
@@ -774,6 +993,42 @@ fn run() -> Result<(), String> {
                     )
                 }
             }
+            for (mode, input, q) in [
+                (FilterMode::LowPass, 100.0, std::f32::consts::FRAC_1_SQRT_2),
+                (FilterMode::LowPass, 8000.0, std::f32::consts::FRAC_1_SQRT_2),
+                (FilterMode::LowPass, 1000.0, 5.0),
+                (FilterMode::LowPass, 1000.0, std::f32::consts::FRAC_1_SQRT_2),
+                (FilterMode::HighPass, 100.0, std::f32::consts::FRAC_1_SQRT_2),
+                (
+                    FilterMode::HighPass,
+                    8000.0,
+                    std::f32::consts::FRAC_1_SQRT_2,
+                ),
+                (
+                    FilterMode::BandPass,
+                    1000.0,
+                    std::f32::consts::FRAC_1_SQRT_2,
+                ),
+            ] {
+                let gain = measure_filter_response(mode, input, 1000.0, q);
+                println!(
+                    "filter={mode:?} input={input:.0}Hz cutoff=1000Hz Q={q:.3} gain={gain:.5}"
+                );
+            }
+            let mut noise = WhiteNoise::new(0x7061_7463_6877_6f72);
+            let mut sum = 0.0_f64;
+            let mut squares = 0.0_f64;
+            for _ in 0..65_536 {
+                let sample = noise.next_bipolar() as f64;
+                sum += sample;
+                squares += sample * sample;
+            }
+            let mean = sum / 65_536.0;
+            let variance = squares / 65_536.0 - mean * mean;
+            println!(
+                "white-noise mean={mean:.6} variance={variance:.6} expected_variance={:.6}",
+                1.0 / 3.0
+            );
             Ok(())
         }
         Command::Stress {
@@ -785,6 +1040,7 @@ fn run() -> Result<(), String> {
             seconds as f32,
             load_preset(None)?,
             &instrument,
+            1.0,
             Some("stress"),
         ),
     }

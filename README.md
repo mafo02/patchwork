@@ -66,7 +66,7 @@ Each musical milestone should include reproducible demonstrations alongside auto
 
 The original Zig implementation completed M0 and M1 and is preserved under the Git tag `zig-m1`.
 
-M1.R established the Rust musical engine foundation. The active milestone is M2.1, adding typed modular instrument graphs.
+M1.R established the Rust musical engine foundation. M2.1 established typed modular instrument graphs. The active milestone is M2.2, adding subtractive synthesis and musical character.
 
 The original specifications and DSP notebook remain historical engineering records.
 
@@ -82,9 +82,9 @@ make spectral
 make stress
 ```
 
-The lightweight CLI supports `patchwork play --note A4 --wave saw`, chords with `--notes C4,E4,G4`, graph selection and demonstrations. `patchwork instruments list` and `patchwork instruments inspect foundation` show the Baseline, Twin and Foundation graphs. Render WAV without a device using `patchwork render --demo graph-comparison --instrument twin --output twin.wav`; other demonstrations cover oscillator behaviour, detuning, sub-oscillation and scheduled parameter movement. Other commands include `analyze`, `presets`, `demos`, `bench`, `spectral` and `stress`. See `patchwork --help`, [M2.1 modular graph notes](docs/dsp/modular-graph.md) and [M1.R DSP notes](docs/dsp/rust-m1r.md).
+The lightweight CLI supports `patchwork play --note A4 --wave saw --volume 0.8`, chords, graph selection and demonstrations. The reference instruments are Baseline, Twin, Foundation, Deep Current, Velvet Circuit, Acid Wire and Dust. Render WAV without a device using `patchwork render --instrument deep-current --demo bass-phrase --output bass.wav`. Demonstrations also cover a filter tour, cutoff sweeps, a pad progression, resonant lead and deterministic noise percussion. `patchwork` prints output peak/RMS, pre-protection peak and clipping/nonfinite counts for renders. Other commands include `analyze`, `presets`, `demos`, `bench`, `spectral` and `stress`. See `patchwork --help`, [M2.2 DSP and calibration notes](docs/dsp/m2.2.md), [M2.1 graph notes](docs/dsp/modular-graph.md) and [M1.R DSP notes](docs/dsp/rust-m1r.md).
 
-The library exposes typed graph definitions, deterministic compilation, preallocated polyphonic execution, validated presets, timed note events and block rendering without audio device or filesystem dependencies. Live output uses CPAL; start at low system volume. The ten-minute `make stress` workload requires a physical CoreAudio device. The current environment reports no CoreAudio devices, so physical audio acceptance remains outstanding.
+The library exposes typed graph definitions, deterministic compilation, preallocated polyphonic execution, validated presets, timed note events and block rendering without audio device or filesystem dependencies. Master volume is normalized from 0 to 1, with 1.0 as unity. Live output uses CPAL; start at a comfortable system level. The ten-minute `make stress` workload requires a physical CoreAudio device. Physical audio acceptance remains subject to device availability.
 
 ## Roadmap
 
@@ -106,7 +106,8 @@ The roadmap is provisional. Each milestone receives a separate implementation sp
 
 - [Architecture](docs/architecture.md)
 - [Agent guidelines](AGENTS.md)
-- [Active milestone](docs/milestones/M2.1.md)
+- [Active milestone](docs/milestones/M2.2.md)
+- [M2.2 DSP and calibration notes](docs/dsp/m2.2.md)
 - [M2.1 modular graph notes](docs/dsp/modular-graph.md)
 - [Rust M1.R DSP and validation](docs/dsp/rust-m1r.md)
 - [Original M1 specification](docs/milestones/M1.md)

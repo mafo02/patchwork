@@ -9,6 +9,7 @@ use std::sync::{
     Arc,
     atomic::{AtomicU32, AtomicU64, Ordering},
 };
+use std::time::Instant;
 
 use rtrb::{Consumer, Producer, RingBuffer};
 
@@ -17,6 +18,7 @@ use crate::{Engine, graph::OutputStatistics};
 pub const COMMAND_CAPACITY: usize = 256;
 pub const OBSERVATION_CAPACITY: usize = 32;
 pub const MAX_COMMANDS_PER_CALLBACK: usize = 64;
+pub const TIMING_CAPACITY: usize = 1_024;
 const MAX_CROSSFADE_FRAMES: usize = 128;
 const MAX_RENDER_CHUNK_FRAMES: usize = 256;
 const OBSERVATION_INTERVAL_SECONDS: f32 = 0.05;
@@ -46,9 +48,43 @@ pub enum RealtimeCommandKind {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct RealtimeCommand {
+    pub sequence: u64,
     /// Commands queued before the most recent panic have an older generation.
     pub panic_generation: u64,
+    pub input_received_ns: u64,
+    pub published_ns: u64,
     pub kind: RealtimeCommandKind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandTimingKind {
+    NoteOn,
+    NoteOff,
+    TriggerNote,
+    SetMasterGain,
+    ActivateInstrument,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandOutcome {
+    Applied,
+    InvalidatedByPanic,
+    Rejected,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub struct CommandTiming {
+    pub sequence: u64,
+    pub kind: CommandTimingKind,
+    pub outcome: CommandOutcome,
+    pub input_to_publish_ns: u64,
+    pub publish_to_callback_ns: u64,
+    pub input_to_callback_ns: u64,
+    /// Sample clock at command application; the next rendered frame uses this clock.
+    pub first_affected_sample_clock: u64,
+    pub callback_frames: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -70,6 +106,11 @@ pub struct AuditionClient {
     panic_generation: Arc<AtomicU64>,
     observation_drops: Arc<AtomicU64>,
     master_gain_target: Arc<AtomicU32>,
+    time_origin: Arc<Instant>,
+    timings: Consumer<CommandTiming>,
+    timing_drops: Arc<AtomicU64>,
+    next_sequence: u64,
+    input_received_ns: Option<u64>,
     failed_publications: u64,
 }
 
@@ -79,10 +120,16 @@ impl AuditionClient {
             self.panic();
             return true;
         }
+        let published_ns = self.monotonic_ns();
+        let input_received_ns = self.input_received_ns.take().unwrap_or(published_ns);
         let command = RealtimeCommand {
+            sequence: self.next_sequence,
             panic_generation: self.panic_generation.load(Ordering::Acquire),
+            input_received_ns,
+            published_ns,
             kind,
         };
+        self.next_sequence = self.next_sequence.wrapping_add(1);
         if self.commands.push(command).is_ok() {
             true
         } else {
@@ -101,6 +148,27 @@ impl AuditionClient {
 
     pub fn panic_generation(&self) -> u64 {
         self.panic_generation.load(Ordering::Acquire)
+    }
+
+    /// Marks terminal event receipt for the next command published by this client.
+    pub fn mark_input_received(&mut self) {
+        self.input_received_ns = Some(self.monotonic_ns());
+    }
+
+    pub fn clear_input_received(&mut self) {
+        self.input_received_ns = None;
+    }
+
+    pub fn monotonic_ns(&self) -> u64 {
+        self.time_origin.elapsed().as_nanos().min(u64::MAX as u128) as u64
+    }
+
+    pub fn pop_timing(&mut self) -> Option<CommandTiming> {
+        self.timings.pop().ok()
+    }
+
+    pub fn timing_drops(&self) -> u64 {
+        self.timing_drops.load(Ordering::Relaxed)
     }
 
     /// A lost release can leave a voice sounding, so recover through panic.
@@ -144,6 +212,9 @@ pub struct RealtimeAudio {
     panic_generation: Arc<AtomicU64>,
     observation_drops: Arc<AtomicU64>,
     master_gain_target: Arc<AtomicU32>,
+    time_origin: Arc<Instant>,
+    timings: Producer<CommandTiming>,
+    timing_drops: Arc<AtomicU64>,
     observed_panic_generation: u64,
     active_instrument: usize,
     master_gain: f32,
@@ -186,15 +257,23 @@ pub fn realtime_channel(
         (engines[initial_instrument].sample_rate() * OBSERVATION_INTERVAL_SECONDS).ceil() as u64;
     let (command_tx, command_rx) = RingBuffer::new(COMMAND_CAPACITY);
     let (observation_tx, observation_rx) = RingBuffer::new(OBSERVATION_CAPACITY);
+    let (timing_tx, timing_rx) = RingBuffer::new(TIMING_CAPACITY);
     let panic_generation = Arc::new(AtomicU64::new(0));
     let observation_drops = Arc::new(AtomicU64::new(0));
     let master_gain_target = Arc::new(AtomicU32::new(initial_master_gain.to_bits()));
+    let time_origin = Arc::new(Instant::now());
+    let timing_drops = Arc::new(AtomicU64::new(0));
     let client = AuditionClient {
         commands: command_tx,
         observations: observation_rx,
         panic_generation: panic_generation.clone(),
         observation_drops: observation_drops.clone(),
         master_gain_target: master_gain_target.clone(),
+        time_origin: time_origin.clone(),
+        timings: timing_rx,
+        timing_drops: timing_drops.clone(),
+        next_sequence: 0,
+        input_received_ns: None,
         failed_publications: 0,
     };
     let audio = RealtimeAudio {
@@ -204,6 +283,9 @@ pub fn realtime_channel(
         panic_generation,
         observation_drops,
         master_gain_target,
+        time_origin,
+        timings: timing_tx,
+        timing_drops,
         observed_panic_generation: 0,
         active_instrument: initial_instrument,
         master_gain: initial_master_gain,
@@ -227,8 +309,10 @@ impl RealtimeAudio {
             output.fill(0.0);
             return;
         }
+        let callback_started_ns = self.monotonic_ns();
         self.observe_panic_request();
-        self.consume_commands();
+        let callback_frames = output.len() as u32 / 2;
+        self.consume_commands(callback_started_ns, callback_frames);
         self.apply_master_gain_target();
         let mut written_frames = 0;
         let total_frames = output.len() / 2;
@@ -313,8 +397,28 @@ impl RealtimeAudio {
         self.active_instrument
     }
 
+    pub fn active_voices(&self) -> usize {
+        self.engines[self.active_instrument].active_voices()
+    }
+
+    pub fn held_voices(&self) -> usize {
+        self.engines[self.active_instrument].held_voices()
+    }
+
+    pub fn output_statistics(&self) -> OutputStatistics {
+        self.engines[self.active_instrument].output_statistics()
+    }
+
+    fn monotonic_ns(&self) -> u64 {
+        self.time_origin.elapsed().as_nanos().min(u64::MAX as u128) as u64
+    }
+
     pub fn failed_commands(&self) -> u64 {
         self.failed_commands
+    }
+
+    pub fn timing_drops(&self) -> u64 {
+        self.timing_drops.load(Ordering::Relaxed)
     }
 
     fn apply_master_gain_target(&mut self) {
@@ -345,7 +449,7 @@ impl RealtimeAudio {
         self.panic_fade_remaining = 64;
     }
 
-    fn consume_commands(&mut self) {
+    fn consume_commands(&mut self, callback_started_ns: u64, callback_frames: u32) {
         for _ in 0..MAX_COMMANDS_PER_CALLBACK {
             let command = match self.commands.pop() {
                 Ok(command) => command,
@@ -356,19 +460,29 @@ impl RealtimeAudio {
                 if self.observed_panic_generation != current_generation {
                     self.observe_panic_request();
                 }
+                self.record_timing(
+                    command,
+                    callback_started_ns,
+                    callback_frames,
+                    CommandOutcome::InvalidatedByPanic,
+                );
                 continue;
             }
-            match command.kind {
+            let outcome = match command.kind {
                 RealtimeCommandKind::NoteOn { note, velocity } => {
                     if self.engines[self.active_instrument]
                         .note_on_velocity(note, velocity, None)
                         .is_err()
                     {
                         self.failed_commands = self.failed_commands.saturating_add(1);
+                        CommandOutcome::Rejected
+                    } else {
+                        CommandOutcome::Applied
                     }
                 }
                 RealtimeCommandKind::NoteOff { note } => {
                     self.engines[self.active_instrument].note_off(note);
+                    CommandOutcome::Applied
                 }
                 RealtimeCommandKind::TriggerNote {
                     note,
@@ -380,27 +494,32 @@ impl RealtimeAudio {
                         .is_err()
                     {
                         self.failed_commands = self.failed_commands.saturating_add(1);
+                        CommandOutcome::Rejected
+                    } else {
+                        CommandOutcome::Applied
                     }
                 }
                 RealtimeCommandKind::SetMasterGain { gain } => {
                     if gain.is_finite() && (0.0..=1.0).contains(&gain) {
                         self.master_gain_target
                             .store(gain.to_bits(), Ordering::Release);
+                        CommandOutcome::Applied
                     } else {
                         self.failed_commands = self.failed_commands.saturating_add(1);
+                        CommandOutcome::Rejected
                     }
                 }
                 RealtimeCommandKind::AllNotesOff => {
                     self.panic_generation.fetch_add(1, Ordering::AcqRel);
                     self.observe_panic_request();
+                    CommandOutcome::Applied
                 }
                 RealtimeCommandKind::ActivateInstrument { index } => {
                     let new_index = index as usize;
                     if new_index >= self.engines.len() {
                         self.failed_commands = self.failed_commands.saturating_add(1);
-                        continue;
-                    }
-                    if new_index != self.active_instrument {
+                        CommandOutcome::Rejected
+                    } else if new_index != self.active_instrument {
                         if let Some(previous_crossfade) = self.crossfade_from.take() {
                             self.engines[previous_crossfade].panic_immediate();
                         }
@@ -412,9 +531,45 @@ impl RealtimeAudio {
                         self.crossfade_from = Some(old_index);
                         self.crossfade_remaining = MAX_CROSSFADE_FRAMES;
                         self.panic_fade_remaining = 0;
+                        CommandOutcome::Applied
+                    } else {
+                        CommandOutcome::Applied
                     }
                 }
-            }
+            };
+            self.record_timing(command, callback_started_ns, callback_frames, outcome);
+        }
+    }
+
+    fn record_timing(
+        &mut self,
+        command: RealtimeCommand,
+        callback_started_ns: u64,
+        callback_frames: u32,
+        outcome: CommandOutcome,
+    ) {
+        let kind = match command.kind {
+            RealtimeCommandKind::NoteOn { .. } => CommandTimingKind::NoteOn,
+            RealtimeCommandKind::NoteOff { .. } => CommandTimingKind::NoteOff,
+            RealtimeCommandKind::TriggerNote { .. } => CommandTimingKind::TriggerNote,
+            RealtimeCommandKind::SetMasterGain { .. } => CommandTimingKind::SetMasterGain,
+            RealtimeCommandKind::ActivateInstrument { .. } => CommandTimingKind::ActivateInstrument,
+            RealtimeCommandKind::AllNotesOff => return,
+        };
+        let timing = CommandTiming {
+            sequence: command.sequence,
+            kind,
+            outcome,
+            input_to_publish_ns: command
+                .published_ns
+                .saturating_sub(command.input_received_ns),
+            publish_to_callback_ns: callback_started_ns.saturating_sub(command.published_ns),
+            input_to_callback_ns: callback_started_ns.saturating_sub(command.input_received_ns),
+            first_affected_sample_clock: self.engines[self.active_instrument].sample_clock(),
+            callback_frames,
+        };
+        if self.timings.push(timing).is_err() {
+            self.timing_drops.fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -595,9 +750,12 @@ mod tests {
         } else {
             let (command_tx, command_rx) = RingBuffer::new(capacity);
             let (observation_tx, observation_rx) = RingBuffer::new(OBSERVATION_CAPACITY);
+            let (timing_tx, timing_rx) = RingBuffer::new(TIMING_CAPACITY);
             let panic_generation = Arc::new(AtomicU64::new(0));
             let observation_drops = Arc::new(AtomicU64::new(0));
             let master_gain_target = Arc::new(AtomicU32::new(0.7_f32.to_bits()));
+            let time_origin = Arc::new(Instant::now());
+            let timing_drops = Arc::new(AtomicU64::new(0));
             (
                 AuditionClient {
                     commands: command_tx,
@@ -605,6 +763,11 @@ mod tests {
                     panic_generation: panic_generation.clone(),
                     observation_drops: observation_drops.clone(),
                     master_gain_target: master_gain_target.clone(),
+                    time_origin: time_origin.clone(),
+                    timings: timing_rx,
+                    timing_drops: timing_drops.clone(),
+                    next_sequence: 0,
+                    input_received_ns: None,
                     failed_publications: 0,
                 },
                 RealtimeAudio {
@@ -614,6 +777,9 @@ mod tests {
                     panic_generation,
                     observation_drops,
                     master_gain_target,
+                    time_origin,
+                    timings: timing_tx,
+                    timing_drops,
                     observed_panic_generation: 0,
                     active_instrument: 0,
                     master_gain: 0.7,
@@ -647,6 +813,26 @@ mod tests {
         audio.process(&mut output);
         assert_eq!(audio.active_instrument(), 1);
         assert_eq!(audio.master_gain, 0.4);
+    }
+
+    #[test]
+    fn command_timing_records_callback_boundary_and_sample_clock() {
+        let (mut client, mut audio) = test_channel(COMMAND_CAPACITY);
+        client.mark_input_received();
+        assert!(client.publish(RealtimeCommandKind::NoteOn {
+            note: 60,
+            velocity: 0.8,
+        }));
+        let mut output = [0.0; 256];
+        audio.process(&mut output);
+        let timing = client.pop_timing().unwrap();
+        assert_eq!(timing.sequence, 0);
+        assert_eq!(timing.kind, CommandTimingKind::NoteOn);
+        assert_eq!(timing.outcome, CommandOutcome::Applied);
+        assert_eq!(timing.callback_frames, 128);
+        assert_eq!(timing.first_affected_sample_clock, 0);
+        assert!(timing.input_to_callback_ns >= timing.publish_to_callback_ns);
+        assert!(timing.input_to_callback_ns >= timing.input_to_publish_ns);
     }
 
     #[test]

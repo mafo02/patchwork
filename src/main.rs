@@ -1,5 +1,6 @@
 use clap::{Parser, Subcommand};
 mod audition_ui;
+mod response_bench;
 use patchwork::{
     Engine, FFT_SIZE, NoteEvent, OscMode, Preset, Wave, analyze,
     dsp::{filter::TptSvf, noise::WhiteNoise},
@@ -237,6 +238,22 @@ enum Command {
         octave: i8,
         #[arg(long, default_value_t = 0.7)]
         volume: f32,
+        #[arg(long)]
+        buffer_frames: Option<u32>,
+        #[arg(long, default_value_t = false)]
+        diagnostics: bool,
+    },
+    BenchResponse {
+        #[arg(long, default_value = "baseline")]
+        instrument: String,
+        #[arg(long, value_enum, default_value = "rapid-run")]
+        workload: response_bench::ResponseWorkload,
+        #[arg(long)]
+        buffer_frames: Option<u32>,
+        #[arg(long, default_value_t = 60)]
+        seconds: u32,
+        #[arg(long)]
+        json_output: Option<PathBuf>,
     },
 }
 #[derive(Subcommand)]
@@ -933,10 +950,36 @@ fn run() -> Result<(), String> {
             preset,
             octave,
             volume,
+            buffer_frames,
+            diagnostics,
         } => {
             let loaded = load_preset(preset.clone())?;
             let preset_label = preset.map(|_| loaded.name.clone());
-            audition_ui::run_audition(loaded, preset_label, instrument, octave, volume)
+            audition_ui::run_audition(
+                loaded,
+                preset_label,
+                instrument,
+                octave,
+                volume,
+                buffer_frames,
+                diagnostics,
+            )
+        }
+        Command::BenchResponse {
+            instrument,
+            workload,
+            buffer_frames,
+            seconds,
+            json_output,
+        } => {
+            let _ = response_bench::run_response_benchmark(
+                workload,
+                &instrument,
+                buffer_frames,
+                seconds,
+                json_output.as_deref(),
+            )?;
+            Ok(())
         }
         Command::Analyze {
             note,

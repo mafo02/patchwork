@@ -1,4 +1,4 @@
-.PHONY: build test run audition offline bench spectral stress clean
+.PHONY: build test run audition bench-response offline bench spectral stress clean
 build:
 	cargo build --release
 test:
@@ -33,6 +33,8 @@ run:
 	cargo run --release -- play --demo arpeggio
 audition:
 	cargo run --release -- audition
+bench-response:
+	cargo run --release -- bench-response
 offline:
 	cargo run --release -- render --instrument velvet-circuit --demo pad-progression --output /tmp/patchwork-pad-progression.wav
 bench:

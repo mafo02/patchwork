@@ -1,0 +1,57 @@
+# Instrument audition
+
+Start the live keyboard audition with:
+
+```sh
+cargo run --release -- audition
+```
+
+Use `--instrument velvet-circuit`, `--preset soft-sine`, `--octave 1` or `--volume 0.7` to choose an instrument, compatible preset, starting octave or master level. The interface lets you audition the existing instruments without changing their synthesis graphs.
+
+## Play notes
+
+Both rows cover a complete octave, including the C at the end:
+
+- Lower: `Z S X D C V G B H N J M ,`
+- Upper: `Q 2 W 3 E R 5 T 6 Y 7 U I`
+
+The lower row starts at C in the selected octave; the upper row starts at the same C one octave higher. The two rows therefore share that C. Letter case does not change note mapping. The default mode is Timed, which releases notes after the current gate duration.
+
+## Controls
+
+| Key | Action |
+|---|---|
+| Up / Down | Previous / next instrument |
+| Left / Right | Lower / raise octave |
+| Tab | Cycle available performance modes |
+| Space | Toggle Timed and Latch |
+| Esc | Panic and release sounding notes |
+| Ctrl-Q | Quit |
+| F1 | Toggle control help |
+| F5 / F6 | Shorter / longer gate |
+| F7 / F8 | Lower / raise master volume |
+| PageDown / PageUp | Alternate octave controls |
+| Home / End | Alternate gate controls |
+
+Performance modes are Timed, Latch and Hold. Latch toggles a note when its key is pressed again. Hold sends note-off when the physical key is released. Hold appears in the Tab cycle only after the terminal has actually sent a key-release event; many terminal configurations do not provide this. Terminal-marked autorepeat retriggers notes in Timed mode and is ignored in Latch and Hold. Terminals that report repeats only as ordinary presses cannot distinguish an autorepeat from a new press, which can limit repeated playing without key-up reporting.
+
+The on-screen meter shows output peak and RMS, requested/active instrument, mode and voice counts, master volume, queue drops and callback frame sizes. Input-to-callback percentiles are shown over the latest 1,024 applied commands. They begin after the terminal delivers a key event and end at the next audio callback boundary; they do not include physical keyboard or speaker latency.
+
+## Audio buffers and diagnostics
+
+By default CPAL uses its default output buffer configuration. Try a fixed request with:
+
+```sh
+cargo run --release -- audition --buffer-frames 128 --diagnostics
+```
+
+Allowed sizes are 64, 128, 256 and 512 frames. If the device cannot accept the request, stream creation reports the error. The interface shows the requested buffer and actual callback frame minimum, average and maximum. `--diagnostics` prints callback counts, audio errors and command latency percentiles after quitting.
+
+The CLI also provides reproducible paced callback workloads:
+
+```sh
+cargo run --release -- bench-response --workload rapid-run --buffer-frames 128
+cargo run --release -- bench-response --workload repeated-note --buffer-frames 128 --seconds 60 --json-output /tmp/repeated-note.json
+```
+
+Other workloads are `polyphonic`, `instrument-switch`, `ui-pressure` and `saturation`. Paced workloads run for 60 seconds by default and repeat their fixed event schedule; `--seconds` accepts 60 through 3,600. Saturation is an immediate bounded-queue recovery check. Reports print a human summary and JSON; `--json-output` saves the JSON report. These workloads simulate callback cadence and do not replace physical audio validation. See [the M2.4 measurement notes](../dsp/rust-m2.4.md) for boundaries, baseline results and acceptance steps.

@@ -1,6 +1,6 @@
 # Architecture
 
-Status: Core-first Rust engine with typed modular graph, subtractive synthesis and limited interactive instrument audition, M2.3.
+Status: Core-first Rust engine with typed modular graph, subtractive synthesis and responsive instrument audition, M2.4.
 
 ## 1. Architectural intent
 
@@ -78,6 +78,12 @@ The CLI contains no musical processing logic.
 ### Instrument audition application (M2.3)
 
 Provides a focused Ratatui/Crossterm keyboard performance adapter around the existing engine. The app owns requested instrument selection, keyboard state, performance mode, octave, gate and volume controls. It displays the instrument and voice state acknowledged by the audio callback separately from the latest request. This is a limited audition view, not the M4 terminal workspace.
+
+### Musical responsiveness (M2.4)
+
+The audition adapter maps two complete chromatic keyboard rows to note actions and provides Nordic-friendly arrow-key instrument and octave selection. It publishes each command to the existing bounded queue without waiting for a terminal redraw. A bounded input batch limits redraw work during bursts. A timing ring correlates terminal event receipt, command publication and callback-boundary application; the UI retains a rolling window and reports percentiles. The callback also reports its actual frame sizes. These clocks exclude physical key actuation, terminal transport, device scheduling and acoustic output.
+
+CPAL's default buffer remains the default unless one of 64, 128, 256 or 512 frames is explicitly requested. The adapter reports the request and actual callback frames; unsupported fixed sizes fail clearly. `bench-response` drives the same command path with deterministic event schedules and produces JSON and human reports. Its paced callbacks and in-memory UI-pressure render are simulations, not physical audio evidence. See [musical responsiveness](architecture/musical-responsiveness.md) and [M2.4 results](dsp/rust-m2.4.md).
 
 ### Future terminal workspace
 
@@ -222,7 +228,7 @@ Split into separate crates only when justified by actual dependency or ownership
 | WAV output | Hound |
 | Serialization | Serde |
 | Nonblocking transport | rtrb |
-| Limited M2.3 instrument audition | Ratatui and Crossterm |
+| Limited M2.3–M2.4 instrument audition | Ratatui and Crossterm |
 | Future M4 terminal workspace | Ratatui and Crossterm |
 
 Use compatible stable versions.
@@ -245,7 +251,7 @@ The intended views include:
 
 The existing visual mockups are design references, not implementation requirements.
 
-The terminal workspace must reuse the musical definitions and engine established by earlier milestones. The limited M2.3 instrument audition is the only pre-M4 terminal interface; do not expand it into the full workspace before M4.
+The terminal workspace must reuse the musical definitions and engine established by earlier milestones. The limited M2.3–M2.4 instrument audition is the only pre-M4 terminal interface; do not expand it into the full workspace before M4.
 
 ## 10. Roadmap
 
@@ -255,6 +261,10 @@ The terminal workspace must reuse the musical definitions and engine established
 - M2.1: Typed modular instrument graphs.
 - M2.2: Subtractive synthesis and musical character.
 - M2.3: Interactive instrument audition.
+- M2.4: Performance responsiveness and playability.
+- M2.5: Modulation and evolving sounds.
+- M2.6: Declarative instrument definitions.
+- M2.7: Musical reference instrument collection.
 - M3: Compound instruments and musical systems.
 - M4: Terminal workspace.
 - M5: Tracker and pattern sequencing.

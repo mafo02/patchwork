@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use cpal::BufferSize;
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use crossterm::{
     event::{
@@ -32,6 +33,109 @@ use ratatui::{
 };
 
 const UI_TICK: Duration = Duration::from_millis(33);
+const MAX_INPUT_EVENTS_PER_REFRESH: usize = 32;
+const CALLBACK_HISTOGRAM_BUCKETS: usize = 1_002;
+
+struct LiveMetrics {
+    sample_rate_hz: u32,
+    audio_errors: AtomicU64,
+    callback_count: AtomicU64,
+    callback_total_frames: AtomicU64,
+    callback_min_frames: AtomicU64,
+    callback_max_frames: AtomicU64,
+    callback_max_duration_ns: AtomicU64,
+    callback_deadline_exceedances: AtomicU64,
+    callback_duration_histogram: [AtomicU64; CALLBACK_HISTOGRAM_BUCKETS],
+}
+
+impl LiveMetrics {
+    fn new(sample_rate_hz: u32) -> Self {
+        Self {
+            sample_rate_hz,
+            audio_errors: AtomicU64::new(0),
+            callback_count: AtomicU64::new(0),
+            callback_total_frames: AtomicU64::new(0),
+            callback_min_frames: AtomicU64::new(u64::MAX),
+            callback_max_frames: AtomicU64::new(0),
+            callback_max_duration_ns: AtomicU64::new(0),
+            callback_deadline_exceedances: AtomicU64::new(0),
+            callback_duration_histogram: std::array::from_fn(|_| AtomicU64::new(0)),
+        }
+    }
+
+    fn record_callback(&self, frames: u64, sample_rate: u32, duration_ns: u64) {
+        self.callback_count.fetch_add(1, Ordering::Relaxed);
+        self.callback_total_frames
+            .fetch_add(frames, Ordering::Relaxed);
+        self.callback_min_frames
+            .fetch_min(frames, Ordering::Relaxed);
+        self.callback_max_frames
+            .fetch_max(frames, Ordering::Relaxed);
+        self.callback_max_duration_ns
+            .fetch_max(duration_ns, Ordering::Relaxed);
+        let deadline_ns = frames.saturating_mul(1_000_000_000) / sample_rate.max(1) as u64;
+        if duration_ns > deadline_ns {
+            self.callback_deadline_exceedances
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        self.callback_duration_histogram[((duration_ns / 1_000).min(1_001)) as usize]
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    fn snapshot(&self) -> LiveSnapshot {
+        let callback_count = self.callback_count.load(Ordering::Relaxed);
+        let callback_min_frames = self.callback_min_frames.load(Ordering::Relaxed);
+        LiveSnapshot {
+            sample_rate_hz: self.sample_rate_hz,
+            audio_errors: self.audio_errors.load(Ordering::Relaxed),
+            callback_count,
+            callback_min_frames: (callback_min_frames != u64::MAX).then_some(callback_min_frames),
+            callback_average_frames: (callback_count > 0).then(|| {
+                self.callback_total_frames.load(Ordering::Relaxed) as f64 / callback_count as f64
+            }),
+            callback_max_frames: (callback_count > 0)
+                .then(|| self.callback_max_frames.load(Ordering::Relaxed)),
+            callback_p50_us: self.duration_percentile_us(callback_count, 0.50),
+            callback_p95_us: self.duration_percentile_us(callback_count, 0.95),
+            callback_p99_us: self.duration_percentile_us(callback_count, 0.99),
+            callback_max_duration_us: (callback_count > 0)
+                .then(|| self.callback_max_duration_ns.load(Ordering::Relaxed) as f64 / 1_000.0),
+            callback_deadline_exceedances: self
+                .callback_deadline_exceedances
+                .load(Ordering::Relaxed),
+        }
+    }
+
+    fn duration_percentile_us(&self, count: u64, quantile: f64) -> Option<f64> {
+        if count == 0 {
+            return None;
+        }
+        let target = (count as f64 * quantile).ceil() as u64;
+        let mut accumulated = 0;
+        for (bucket, samples) in self.callback_duration_histogram.iter().enumerate() {
+            accumulated += samples.load(Ordering::Relaxed);
+            if accumulated >= target {
+                return Some(bucket.min(1_000) as f64);
+            }
+        }
+        None
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct LiveSnapshot {
+    sample_rate_hz: u32,
+    audio_errors: u64,
+    callback_count: u64,
+    callback_min_frames: Option<u64>,
+    callback_average_frames: Option<f64>,
+    callback_max_frames: Option<u64>,
+    callback_p50_us: Option<f64>,
+    callback_p95_us: Option<f64>,
+    callback_p99_us: Option<f64>,
+    callback_max_duration_us: Option<f64>,
+    callback_deadline_exceedances: u64,
+}
 
 pub fn run_audition(
     preset: Preset,
@@ -39,7 +143,14 @@ pub fn run_audition(
     instrument: Option<String>,
     octave: i8,
     volume: f32,
+    buffer_frames: Option<u32>,
+    diagnostics: bool,
 ) -> Result<(), String> {
+    if let Some(frames) = buffer_frames
+        && ![64, 128, 256, 512].contains(&frames)
+    {
+        return Err("buffer frames must be one of 64, 128, 256 or 512".into());
+    }
     preset.validate()?;
     if !(-3..=3).contains(&octave) {
         return Err("octave must be in -3..=3".into());
@@ -75,6 +186,10 @@ pub fn run_audition(
         ));
     }
     let sample_rate = device_config.sample_rate().0;
+    let mut stream_config: cpal::StreamConfig = device_config.clone().into();
+    if let Some(frames) = buffer_frames {
+        stream_config.buffer_size = BufferSize::Fixed(frames);
+    }
     let mut names = Vec::new();
     let mut engines = Vec::new();
     let mut selected = 0;
@@ -101,21 +216,29 @@ pub fn run_audition(
         names.push(label);
     }
     let (mut client, audio) = realtime_channel(engines, selected, volume)?;
-    let stream_errors = Arc::new(AtomicU64::new(0));
-    let error_counter = stream_errors.clone();
+    let metrics = Arc::new(LiveMetrics::new(sample_rate));
+    let callback_metrics = metrics.clone();
+    let error_metrics = metrics.clone();
     let mut realtime = Some(audio);
     let stream = device
         .build_output_stream(
-            &device_config.into(),
+            &stream_config,
             move |output: &mut [f32], _| {
+                let started = Instant::now();
+                let frames = (output.len() / 2) as u64;
                 if let Some(audio) = realtime.as_mut() {
                     audio.process(output);
                 } else {
                     output.fill(0.0);
                 }
+                callback_metrics.record_callback(
+                    frames,
+                    sample_rate,
+                    started.elapsed().as_nanos().min(u64::MAX as u128) as u64,
+                );
             },
             move |error| {
-                error_counter.fetch_add(1, Ordering::Relaxed);
+                error_metrics.audio_errors.fetch_add(1, Ordering::Relaxed);
                 eprintln!("audio stream error: {error}");
             },
             None,
@@ -125,7 +248,14 @@ pub fn run_audition(
 
     let mut app = AuditionState::new(names, selected, volume);
     app.octave = octave;
-    run_terminal(&mut app, &mut client, sample_rate, &stream_errors)
+    run_terminal(
+        &mut app,
+        &mut client,
+        sample_rate,
+        &metrics,
+        buffer_frames,
+        diagnostics,
+    )
 }
 
 struct TerminalGuard {
@@ -164,26 +294,130 @@ fn run_terminal(
     app: &mut AuditionState,
     client: &mut patchwork::audition::AuditionClient,
     sample_rate: u32,
-    stream_errors: &AtomicU64,
+    metrics: &LiveMetrics,
+    requested_buffer: Option<u32>,
+    diagnostics: bool,
 ) -> Result<(), String> {
-    let _guard = TerminalGuard::enter()?;
-    let backend = CrosstermBackend::new(io::stdout());
-    let mut terminal = Terminal::new(backend).map_err(|error| error.to_string())?;
-    let loop_result = event_loop(&mut terminal, app, client, sample_rate, stream_errors);
-    app.apply(AuditionAction::Panic, client, sample_rate);
-    let panic_generation = client.panic_generation();
-    let shutdown_deadline = Instant::now() + Duration::from_millis(250);
-    while Instant::now() < shutdown_deadline {
-        if client.latest_observation().is_some_and(|observation| {
-            observation.panic_generation == panic_generation
-                && observation.active_voices == 0
-                && observation.callback_peak <= 0.0001
-        }) {
-            break;
+    let (loop_result, latency) = {
+        let _guard = TerminalGuard::enter()?;
+        let backend = CrosstermBackend::new(io::stdout());
+        let mut terminal = Terminal::new(backend).map_err(|error| error.to_string())?;
+        let (loop_result, latency) = event_loop(
+            &mut terminal,
+            app,
+            client,
+            sample_rate,
+            metrics,
+            requested_buffer,
+        );
+        app.apply(AuditionAction::Panic, client, sample_rate);
+        let panic_generation = client.panic_generation();
+        let shutdown_deadline = Instant::now() + Duration::from_millis(250);
+        while Instant::now() < shutdown_deadline {
+            if client.latest_observation().is_some_and(|observation| {
+                observation.panic_generation == panic_generation
+                    && observation.active_voices == 0
+                    && observation.callback_peak <= 0.0001
+            }) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
         }
-        std::thread::sleep(Duration::from_millis(5));
+        (loop_result, latency)
+    };
+    if diagnostics {
+        let snapshot = metrics.snapshot();
+        eprintln!(
+            "\nAudition diagnostics: {} Hz stereo f32; requested buffer={} frames; callbacks={} frames min/avg/max={:?}/{:?}/{:?}; execution p50/p95/p99/max={:?}/{:?}/{:?}/{:?} us; deadline exceedances={}; audio errors={}",
+            snapshot.sample_rate_hz,
+            requested_buffer.map_or_else(|| "default".into(), |frames| frames.to_string()),
+            snapshot.callback_count,
+            snapshot.callback_min_frames,
+            snapshot.callback_average_frames,
+            snapshot.callback_max_frames,
+            snapshot.callback_p50_us,
+            snapshot.callback_p95_us,
+            snapshot.callback_p99_us,
+            snapshot.callback_max_duration_us,
+            snapshot.callback_deadline_exceedances,
+            snapshot.audio_errors,
+        );
+        latency.print();
     }
     loop_result
+}
+
+#[derive(Default)]
+struct InteractiveLatency {
+    input_to_publish_ns: LatencyWindow,
+    input_to_callback_ns: LatencyWindow,
+    dropped: u64,
+}
+
+struct LatencyWindow {
+    values: [u64; 1024],
+    next: usize,
+    len: usize,
+}
+
+impl Default for LatencyWindow {
+    fn default() -> Self {
+        Self {
+            values: [0; 1024],
+            next: 0,
+            len: 0,
+        }
+    }
+}
+
+impl LatencyWindow {
+    fn push(&mut self, value: u64) {
+        self.values[self.next] = value;
+        self.next = (self.next + 1) % self.values.len();
+        self.len = (self.len + 1).min(self.values.len());
+    }
+
+    fn samples(&self) -> &[u64] {
+        &self.values[..self.len]
+    }
+}
+
+impl InteractiveLatency {
+    fn collect(&mut self, client: &mut patchwork::audition::AuditionClient) {
+        while let Some(timing) = client.pop_timing() {
+            if timing.outcome == patchwork::audition::CommandOutcome::Applied {
+                self.input_to_publish_ns.push(timing.input_to_publish_ns);
+                self.input_to_callback_ns.push(timing.input_to_callback_ns);
+            }
+        }
+        self.dropped = client.timing_drops();
+    }
+
+    fn print(&self) {
+        eprintln!(
+            "Command latency (microseconds): applied={} dropped_samples={} input→publish p50/p95/p99={:?}/{:?}/{:?}; input→callback p50/p95/p99={:?}/{:?}/{:?}",
+            self.input_to_callback_ns.len,
+            self.dropped,
+            percentile_us(self.input_to_publish_ns.samples(), 0.50),
+            percentile_us(self.input_to_publish_ns.samples(), 0.95),
+            percentile_us(self.input_to_publish_ns.samples(), 0.99),
+            percentile_us(self.input_to_callback_ns.samples(), 0.50),
+            percentile_us(self.input_to_callback_ns.samples(), 0.95),
+            percentile_us(self.input_to_callback_ns.samples(), 0.99)
+        );
+    }
+}
+
+fn percentile_us(values: &[u64], quantile: f64) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    let mut ordered = values.to_vec();
+    ordered.sort_unstable();
+    let index = ((ordered.len() as f64 * quantile).ceil() as usize)
+        .saturating_sub(1)
+        .min(ordered.len() - 1);
+    Some(ordered[index] as f64 / 1_000.0)
 }
 
 fn event_loop(
@@ -191,106 +425,252 @@ fn event_loop(
     app: &mut AuditionState,
     client: &mut patchwork::audition::AuditionClient,
     sample_rate: u32,
-    stream_errors: &AtomicU64,
-) -> Result<(), String> {
+    metrics: &LiveMetrics,
+    requested_buffer: Option<u32>,
+) -> (Result<(), String>, InteractiveLatency) {
     let mut pressed_keys = HashSet::with_capacity(32);
-    let mut held_notes = HashMap::with_capacity(32);
+    let mut held_notes: HashMap<KeyCode, PhysicalPress> = HashMap::with_capacity(32);
+    let mut note_owners: HashMap<u8, usize> = HashMap::with_capacity(32);
+    let mut latency = InteractiveLatency::default();
+    let mut hold_supported = false;
+    let mut show_help = false;
     let mut quit = false;
-    while !quit {
-        if let Some(observation) = client.latest_observation() {
-            app.update_observation(observation);
-        }
-        terminal
-            .draw(|frame| draw(frame, app, client, stream_errors.load(Ordering::Relaxed)))
-            .map_err(|error| error.to_string())?;
-        if !event::poll(UI_TICK).map_err(|error| error.to_string())? {
-            continue;
-        }
-        match event::read().map_err(|error| error.to_string())? {
-            Event::Key(key) => {
-                if key.code == KeyCode::Esc {
-                    app.apply(AuditionAction::Panic, client, sample_rate);
-                    pressed_keys.clear();
-                    held_notes.clear();
-                    continue;
+    let result = (|| -> Result<(), String> {
+        while !quit {
+            latency.collect(client);
+            if let Some(observation) = client.latest_observation() {
+                app.update_observation(observation);
+            }
+            terminal
+                .draw(|frame| {
+                    draw(
+                        frame,
+                        app,
+                        client,
+                        metrics.snapshot(),
+                        ViewState {
+                            hold_supported,
+                            show_help,
+                            requested_buffer,
+                            latency: &latency,
+                        },
+                    )
+                })
+                .map_err(|error| error.to_string())?;
+            for event_index in 0..MAX_INPUT_EVENTS_PER_REFRESH {
+                let timeout = if event_index == 0 {
+                    UI_TICK
+                } else {
+                    Duration::ZERO
+                };
+                if !event::poll(timeout).map_err(|error| error.to_string())? {
+                    break;
                 }
-                if key.kind == KeyEventKind::Release {
-                    if let Some(note) = held_notes.remove(&key.code)
-                        && app.mode == PerformanceMode::Hold
-                    {
-                        app.apply(AuditionAction::NoteUp(note), client, sample_rate);
+                let event = event::read().map_err(|error| error.to_string())?;
+                match event {
+                    Event::Key(key) => {
+                        client.mark_input_received();
+                        if key.kind == KeyEventKind::Release {
+                            hold_supported = true;
+                        }
+                        if key.code == KeyCode::Esc {
+                            app.apply(AuditionAction::Panic, client, sample_rate);
+                            pressed_keys.clear();
+                            held_notes.clear();
+                            note_owners.clear();
+                            client.clear_input_received();
+                            continue;
+                        }
+                        if key.kind == KeyEventKind::Release {
+                            if let Some(press) = held_notes.remove(&key.code)
+                                && let Some(note) = release_note_owner(press, &mut note_owners)
+                            {
+                                app.apply(AuditionAction::NoteUp(note), client, sample_rate);
+                            }
+                            pressed_keys.remove(&key.code);
+                            client.clear_input_received();
+                            continue;
+                        }
+                        if key.kind == KeyEventKind::Repeat {
+                            if app.mode == PerformanceMode::Timed
+                                && let Some(note) = key_note(key.code, app.octave)
+                            {
+                                app.apply(AuditionAction::NoteDown(note), client, sample_rate);
+                            }
+                            client.clear_input_received();
+                            continue;
+                        }
+                        if key.kind != KeyEventKind::Press || !pressed_keys.insert(key.code) {
+                            client.clear_input_received();
+                            continue;
+                        }
+                        quit = handle_key(
+                            key.code,
+                            key.modifiers,
+                            app,
+                            client,
+                            sample_rate,
+                            &mut held_notes,
+                            &mut note_owners,
+                            &mut show_help,
+                            hold_supported,
+                        );
+                        if key.code == KeyCode::Char(' ') {
+                            pressed_keys.clear();
+                            held_notes.clear();
+                            note_owners.clear();
+                        }
+                        client.clear_input_received();
                     }
-                    pressed_keys.remove(&key.code);
-                    continue;
-                }
-                if key.kind != KeyEventKind::Press || !pressed_keys.insert(key.code) {
-                    continue;
-                }
-                quit = handle_key(
-                    key.code,
-                    key.modifiers,
-                    app,
-                    client,
-                    sample_rate,
-                    &mut held_notes,
-                );
-                if key.code == KeyCode::Char(' ') {
-                    pressed_keys.clear();
-                    held_notes.clear();
+                    Event::Resize(_, _) => {}
+                    _ => {}
                 }
             }
-            Event::Resize(_, _) => {}
-            _ => {}
         }
-    }
-    Ok(())
+        Ok(())
+    })();
+    (result, latency)
 }
 
+#[derive(Clone, Copy)]
+struct PhysicalPress {
+    note: u8,
+    mode: PerformanceMode,
+}
+
+fn register_note_owner(note: u8, owners: &mut HashMap<u8, usize>) -> bool {
+    if let Some(count) = owners.get_mut(&note) {
+        *count += 1;
+        false
+    } else {
+        owners.insert(note, 1);
+        true
+    }
+}
+
+fn release_note_owner(press: PhysicalPress, owners: &mut HashMap<u8, usize>) -> Option<u8> {
+    if press.mode != PerformanceMode::Hold {
+        return None;
+    }
+    let count = owners.get_mut(&press.note)?;
+    *count = count.saturating_sub(1);
+    if *count == 0 {
+        owners.remove(&press.note);
+        Some(press.note)
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn handle_key(
     key: KeyCode,
     modifiers: KeyModifiers,
     app: &mut AuditionState,
     client: &mut patchwork::audition::AuditionClient,
     sample_rate: u32,
-    held_notes: &mut HashMap<KeyCode, u8>,
+    held_notes: &mut HashMap<KeyCode, PhysicalPress>,
+    note_owners: &mut HashMap<u8, usize>,
+    show_help: &mut bool,
+    hold_supported: bool,
 ) -> bool {
     if key == KeyCode::Char('q') && modifiers.contains(KeyModifiers::CONTROL) {
         return true;
     }
     match key {
-        KeyCode::Char('[') => select_instrument(app, client, -1, sample_rate),
-        KeyCode::Char(']') => select_instrument(app, client, 1, sample_rate),
-        KeyCode::Char(',') => app.apply(AuditionAction::ChangeOctave(-1), client, sample_rate),
-        KeyCode::Char('.') => app.apply(AuditionAction::ChangeOctave(1), client, sample_rate),
+        KeyCode::Up => {
+            select_instrument(app, client, -1, sample_rate);
+            held_notes.clear();
+            note_owners.clear();
+        }
+        KeyCode::Down => {
+            select_instrument(app, client, 1, sample_rate);
+            held_notes.clear();
+            note_owners.clear();
+        }
+        KeyCode::Left | KeyCode::PageDown => {
+            app.apply(AuditionAction::ChangeOctave(-1), client, sample_rate)
+        }
+        KeyCode::Right | KeyCode::PageUp => {
+            app.apply(AuditionAction::ChangeOctave(1), client, sample_rate)
+        }
+        KeyCode::F(1) => *show_help = !*show_help,
+        KeyCode::F(5) | KeyCode::Home => {
+            app.apply(AuditionAction::ChangeGate(-50), client, sample_rate)
+        }
+        KeyCode::F(6) | KeyCode::End => {
+            app.apply(AuditionAction::ChangeGate(50), client, sample_rate)
+        }
+        KeyCode::F(7) => app.apply(AuditionAction::ChangeVolume(-0.05), client, sample_rate),
+        KeyCode::F(8) => app.apply(AuditionAction::ChangeVolume(0.05), client, sample_rate),
+        KeyCode::Tab => {
+            let next = next_mode(app.mode, hold_supported);
+            if app.mode != next && !app.notes.is_empty() {
+                app.apply(AuditionAction::Panic, client, sample_rate);
+            }
+            app.apply(AuditionAction::SetMode(next), client, sample_rate);
+            held_notes.clear();
+            note_owners.clear();
+        }
+        KeyCode::Char(' ') => {
+            app.apply(
+                AuditionAction::SetMode(space_mode(app.mode)),
+                client,
+                sample_rate,
+            );
+            if !app.notes.is_empty() {
+                app.apply(AuditionAction::Panic, client, sample_rate);
+            }
+            held_notes.clear();
+            note_owners.clear();
+        }
         KeyCode::Char('-') => app.apply(AuditionAction::ChangeGate(-50), client, sample_rate),
         KeyCode::Char('=') | KeyCode::Char('+') => {
             app.apply(AuditionAction::ChangeGate(50), client, sample_rate)
         }
-        KeyCode::Up => app.apply(AuditionAction::ChangeVolume(0.05), client, sample_rate),
-        KeyCode::Down => app.apply(AuditionAction::ChangeVolume(-0.05), client, sample_rate),
-        KeyCode::Char('1') => app.apply(
-            AuditionAction::SetMode(PerformanceMode::Timed),
-            client,
-            sample_rate,
-        ),
-        KeyCode::Char('2') => app.apply(
-            AuditionAction::SetMode(PerformanceMode::Latch),
-            client,
-            sample_rate,
-        ),
-        KeyCode::Char('3') => app.apply(
-            AuditionAction::SetMode(PerformanceMode::Hold),
-            client,
-            sample_rate,
-        ),
         _ => {
             if let Some(note) = key_note(key, app.octave) {
-                held_notes.insert(key, note);
+                if app.mode == PerformanceMode::Hold && !register_note_owner(note, note_owners) {
+                    held_notes.insert(
+                        key,
+                        PhysicalPress {
+                            note,
+                            mode: app.mode,
+                        },
+                    );
+                    return false;
+                }
+                held_notes.insert(
+                    key,
+                    PhysicalPress {
+                        note,
+                        mode: app.mode,
+                    },
+                );
+                if app.mode == PerformanceMode::Hold {
+                    note_owners.insert(note, 1);
+                }
                 app.apply(AuditionAction::NoteDown(note), client, sample_rate);
             }
         }
     }
     false
+}
+
+fn next_mode(mode: PerformanceMode, hold_supported: bool) -> PerformanceMode {
+    match mode {
+        PerformanceMode::Timed => PerformanceMode::Latch,
+        PerformanceMode::Latch if hold_supported => PerformanceMode::Hold,
+        PerformanceMode::Latch | PerformanceMode::Hold => PerformanceMode::Timed,
+    }
+}
+
+fn space_mode(mode: PerformanceMode) -> PerformanceMode {
+    if mode == PerformanceMode::Latch {
+        PerformanceMode::Timed
+    } else {
+        PerformanceMode::Latch
+    }
 }
 
 fn select_instrument(
@@ -321,6 +701,7 @@ pub fn key_note(key: KeyCode, octave: i8) -> Option<u8> {
         KeyCode::Char('n') | KeyCode::Char('N') => 9,
         KeyCode::Char('j') | KeyCode::Char('J') => 10,
         KeyCode::Char('m') | KeyCode::Char('M') => 11,
+        KeyCode::Char(',') => 12,
         KeyCode::Char('q') | KeyCode::Char('Q') => 12,
         KeyCode::Char('2') => 13,
         KeyCode::Char('w') | KeyCode::Char('W') => 14,
@@ -333,26 +714,35 @@ pub fn key_note(key: KeyCode, octave: i8) -> Option<u8> {
         KeyCode::Char('y') | KeyCode::Char('Y') => 21,
         KeyCode::Char('7') => 22,
         KeyCode::Char('u') | KeyCode::Char('U') => 23,
+        KeyCode::Char('i') | KeyCode::Char('I') => 24,
         _ => return None,
     };
     let note = 60_i16 + octave as i16 * 12 + semitone;
     (0..=127).contains(&note).then_some(note as u8)
 }
 
+struct ViewState<'a> {
+    hold_supported: bool,
+    show_help: bool,
+    requested_buffer: Option<u32>,
+    latency: &'a InteractiveLatency,
+}
+
 fn draw(
     frame: &mut ratatui::Frame<'_>,
     app: &AuditionState,
     client: &patchwork::audition::AuditionClient,
-    stream_errors: u64,
+    metrics: LiveSnapshot,
+    view: ViewState<'_>,
 ) {
     let areas = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3),
             Constraint::Length(5),
-            Constraint::Length(4),
-            Constraint::Min(6),
-            Constraint::Length(3),
+            Constraint::Length(5),
+            Constraint::Length(5),
+            Constraint::Length(6),
         ])
         .split(frame.area());
     let observed_name = app
@@ -423,7 +813,7 @@ fn draw(
             observed_volume,
             client.failed_publications(),
             client.observation_drops(),
-            stream_errors
+            metrics.audio_errors
         )),
         app.last_error.map_or_else(
             || Line::from(""),
@@ -436,15 +826,17 @@ fn draw(
     let notes = Paragraph::new(vec![
         Line::from(vec![
             Span::styled("Upper row  ", Style::default().fg(Color::Cyan)),
-            Span::raw("Q 2 W 3 E R 5 T 6 Y 7 U  (upper octave)"),
+            Span::raw("Q 2 W 3 E R 5 T 6 Y 7 U I  (C to C)"),
         ]),
         Line::from(vec![
             Span::styled("Lower row  ", Style::default().fg(Color::Cyan)),
-            Span::raw("Z S X D C V G B H N J M  (chromatic)"),
+            Span::raw("Z S X D C V G B H N J M ,  (C to C)"),
         ]),
-        Line::from(
-            "Press a row like a piano; in Hold mode physical key-release events stop notes.",
-        ),
+        Line::from(if view.hold_supported {
+            "Hold is available: key releases detected."
+        } else {
+            "Hold unavailable until key releases are detected."
+        }),
     ])
     .block(
         Block::default()
@@ -453,10 +845,52 @@ fn draw(
     );
     frame.render_widget(notes, areas[3]);
 
-    let controls = Paragraph::new(
-        "1 timed  2 latch  3 hold  [ ] instrument  , . octave  - = gate  ↑ ↓ volume  Space/Esc panic  Ctrl-Q quit",
-    )
-    .block(Block::default().borders(Borders::ALL));
+    let buffer_text = view
+        .requested_buffer
+        .map_or_else(|| "default".into(), |frames| frames.to_string());
+    let controls_lines = if view.show_help {
+        vec![
+            Line::from("↑/↓ instrument  ←/→ octave  Tab mode  Space timed/latch"),
+            Line::from("Esc panic  Ctrl-Q quit  F1 close help  F5/F6 gate  F7/F8 volume"),
+            Line::from("PageUp/PageDown octave  Home/End gate  Hold needs key-release support"),
+        ]
+    } else {
+        vec![
+            Line::from(
+                "↑/↓ instrument ←/→ octave Tab mode Space timed/latch Esc panic Ctrl-Q quit",
+            ),
+            Line::from(format!(
+                "F5/F6 gate F7/F8 volume F1 help | buffer {buffer_text}; {} Hz stereo f32",
+                metrics.sample_rate_hz
+            )),
+            Line::from(format!(
+                "Frames min/avg/max {}/{:.0}/{} | exec p99/max {}/{} µs | late {}",
+                metrics.callback_min_frames.unwrap_or(0),
+                metrics.callback_average_frames.unwrap_or(0.0),
+                metrics.callback_max_frames.unwrap_or(0),
+                display_metric(metrics.callback_p99_us),
+                display_metric(metrics.callback_max_duration_us),
+                metrics.callback_deadline_exceedances
+            )),
+        ]
+    };
+    let latency_line = format!(
+        "Input→CB ms p50/p95/p99 {}/{}/{} n={} drop={}",
+        display_metric(
+            percentile_us(view.latency.input_to_callback_ns.samples(), 0.50).map(|v| v / 1000.0)
+        ),
+        display_metric(
+            percentile_us(view.latency.input_to_callback_ns.samples(), 0.95).map(|v| v / 1000.0)
+        ),
+        display_metric(
+            percentile_us(view.latency.input_to_callback_ns.samples(), 0.99).map(|v| v / 1000.0)
+        ),
+        view.latency.input_to_callback_ns.len,
+        view.latency.dropped
+    );
+    let mut controls_lines = controls_lines;
+    controls_lines.push(Line::from(latency_line));
+    let controls = Paragraph::new(controls_lines).block(Block::default().borders(Borders::ALL));
     frame.render_widget(controls, areas[4]);
 }
 
@@ -466,6 +900,10 @@ fn dbfs(amplitude: f32) -> f32 {
     } else {
         20.0 * amplitude.log10()
     }
+}
+
+fn display_metric(value: Option<f64>) -> String {
+    value.map_or_else(|| "n/a".to_string(), |value| format!("{value:.2}"))
 }
 
 fn note_name(note: u8) -> String {
@@ -481,17 +919,96 @@ mod tests {
 
     #[test]
     fn keyboard_rows_are_chromatic_and_follow_octave() {
-        let lower: Vec<_> = "zsxdcvgbhnjm"
+        let lower: Vec<_> = "zsxdcvgbhnjm,"
             .chars()
             .map(|key| key_note(KeyCode::Char(key), 0).unwrap())
             .collect();
-        assert_eq!(lower, (60..72).collect::<Vec<_>>());
-        let upper: Vec<_> = ['q', '2', 'w', '3', 'e', 'r', '5', 't', '6', 'y', '7', 'u']
-            .into_iter()
-            .map(|key| key_note(KeyCode::Char(key), 0).unwrap())
-            .collect();
-        assert_eq!(upper, (72..84).collect::<Vec<_>>());
+        assert_eq!(lower, (60..=72).collect::<Vec<_>>());
+        let upper: Vec<_> = [
+            'q', '2', 'w', '3', 'e', 'r', '5', 't', '6', 'y', '7', 'u', 'i',
+        ]
+        .into_iter()
+        .map(|key| key_note(KeyCode::Char(key), 0).unwrap())
+        .collect();
+        assert_eq!(upper, (72..=84).collect::<Vec<_>>());
         assert_eq!(key_note(KeyCode::Char('z'), 1), Some(72));
         assert_eq!(key_note(KeyCode::Char('z'), 6), None);
+        assert_eq!(key_note(KeyCode::Char(','), 0), Some(72));
+        assert_eq!(key_note(KeyCode::Char('i'), 0), Some(84));
+        assert_eq!(key_note(KeyCode::Char('Z'), 0), Some(60));
+    }
+
+    #[test]
+    fn tab_only_offers_hold_after_terminal_release_support_is_observed() {
+        assert_eq!(
+            next_mode(PerformanceMode::Timed, false),
+            PerformanceMode::Latch
+        );
+        assert_eq!(
+            next_mode(PerformanceMode::Latch, false),
+            PerformanceMode::Timed
+        );
+        assert_eq!(
+            next_mode(PerformanceMode::Latch, true),
+            PerformanceMode::Hold
+        );
+        assert_eq!(
+            next_mode(PerformanceMode::Hold, true),
+            PerformanceMode::Timed
+        );
+        assert_eq!(space_mode(PerformanceMode::Timed), PerformanceMode::Latch);
+        assert_eq!(space_mode(PerformanceMode::Hold), PerformanceMode::Latch);
+        assert_eq!(space_mode(PerformanceMode::Latch), PerformanceMode::Timed);
+    }
+
+    #[test]
+    fn held_pitch_releases_after_its_last_physical_key_owner() {
+        let mut owners = HashMap::new();
+        assert!(register_note_owner(60, &mut owners));
+        assert!(!register_note_owner(60, &mut owners));
+        let press = PhysicalPress {
+            note: 60,
+            mode: PerformanceMode::Hold,
+        };
+        assert_eq!(release_note_owner(press, &mut owners), None);
+        assert_eq!(owners.get(&60), Some(&1));
+        assert_eq!(release_note_owner(press, &mut owners), Some(60));
+        assert!(!owners.contains_key(&60));
+        assert_eq!(
+            release_note_owner(
+                PhysicalPress {
+                    note: 60,
+                    mode: PerformanceMode::Timed,
+                },
+                &mut owners,
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn interactive_latency_window_is_bounded_and_percentiles_handle_empty_input() {
+        let mut window = LatencyWindow::default();
+        assert_eq!(percentile_us(window.samples(), 0.99), None);
+        for value in 1..=1025 {
+            window.push(value);
+        }
+        assert_eq!(window.len, 1024);
+        assert_eq!(percentile_us(window.samples(), 0.50), Some(0.513));
+    }
+
+    #[test]
+    fn live_callback_metrics_use_observed_frames_for_deadlines() {
+        let metrics = LiveMetrics::new(48_000);
+        metrics.record_callback(64, 48_000, 1_000_000);
+        metrics.record_callback(128, 48_000, 3_000_000);
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.callback_count, 2);
+        assert_eq!(snapshot.sample_rate_hz, 48_000);
+        assert_eq!(snapshot.callback_min_frames, Some(64));
+        assert_eq!(snapshot.callback_average_frames, Some(96.0));
+        assert_eq!(snapshot.callback_max_frames, Some(128));
+        assert_eq!(snapshot.callback_deadline_exceedances, 1);
+        assert_eq!(snapshot.callback_max_duration_us, Some(3_000.0));
     }
 }

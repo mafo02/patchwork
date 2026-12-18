@@ -48,7 +48,7 @@ Build what makes Patchwork unique. Borrow established infrastructure.
 | WAV export | Hound |
 | Serialization | Serde |
 | Nonblocking queues | rtrb |
-| Limited instrument audition (M2.3) | Ratatui and Crossterm |
+| Limited instrument audition (M2.3–M2.4) | Ratatui and Crossterm |
 | Future terminal workspace (M4) | Ratatui and Crossterm |
 
 The primary development platform is macOS ARM64.
@@ -67,7 +67,7 @@ Each musical milestone should include reproducible demonstrations alongside auto
 
 The original Zig implementation completed M0 and M1 and is preserved under the Git tag `zig-m1`.
 
-M1.R established the Rust musical engine foundation. M2.1 established typed modular instrument graphs, and M2.2 added subtractive synthesis and musical character. The active milestone is M2.3, a focused interactive instrument audition application.
+M1.R established the Rust musical engine foundation. M2.1 established typed modular instrument graphs, and M2.2 added subtractive synthesis and musical character. M2.3 introduced focused instrument audition; M2.4 completes both playable keyboard rows, accessible performance controls, live timing diagnostics and repeatable responsiveness reports.
 
 The original specifications and DSP notebook remain historical engineering records.
 
@@ -84,7 +84,7 @@ make spectral
 make stress
 ```
 
-The CLI supports `patchwork play --note A4 --wave saw --volume 0.8`, chords, graph selection and demonstrations. Run `patchwork audition` for keyboard performance, or choose an instrument with `--instrument velvet-circuit`, a version-1 preset with `--preset soft-sine`, and a starting octave or volume with `--octave 1 --volume 0.7`. The audition view supports timed, latch and terminal key-release modes, live voice/output meters, safe instrument switching and panic. `[`/`]` select instruments, `,`/`.` shift octave, `-`/`=` adjust gate duration, arrows change volume, and Esc panics. See the controls on screen for the complete map. The reference instruments are Baseline, Twin, Foundation, Deep Current, Velvet Circuit, Acid Wire and Dust. Render WAV without a device using `patchwork render --instrument deep-current --demo bass-phrase --output bass.wav`. `patchwork` prints output peak/RMS, pre-protection peak and clipping/nonfinite counts for renders. Other commands include `analyze`, `presets`, `demos`, `bench`, `spectral` and `stress`. See `patchwork --help`, [M2.3 audition design and acceptance notes](docs/milestones/M2.3.md), [M2.2 DSP and calibration notes](docs/dsp/m2.2.md), [M2.1 graph notes](docs/dsp/modular-graph.md) and [M1.R DSP notes](docs/dsp/rust-m1r.md).
+The CLI supports `patchwork play --note A4 --wave saw --volume 0.8`, chords, graph selection and demonstrations. Run `patchwork audition` for keyboard performance, or choose an instrument with `--instrument velvet-circuit`, a version-1 preset with `--preset soft-sine`, and a starting octave or volume with `--octave 1 --volume 0.7`. The two chromatic rows are `Z S X D C V G B H N J M ,` and `Q 2 W 3 E R 5 T 6 Y 7 U I`. Arrows select instruments and octaves; Tab cycles available modes; Space toggles Timed/Latch; F5–F8 adjust gate and volume; Esc panics and Ctrl-Q quits. `--buffer-frames 64|128|256|512` requests a fixed callback size, and `--diagnostics` prints live timing at exit. `patchwork bench-response` provides six paced workloads with human and JSON reports; timed workloads run for 60 seconds by default (`--seconds` sets 60–3,600 seconds). These simulations are not physical latency measurements. See [the audition guide](docs/user/audition.md), [M2.4 responsiveness results](docs/dsp/rust-m2.4.md), [M2.3 audition design and acceptance notes](docs/milestones/M2.3.md), [M2.2 DSP and calibration notes](docs/dsp/m2.2.md), [M2.1 graph notes](docs/dsp/modular-graph.md) and [M1.R DSP notes](docs/dsp/rust-m1r.md).
 
 The library exposes typed graph definitions, deterministic compilation, preallocated polyphonic execution, validated presets, timed note events and block rendering without audio device or filesystem dependencies. Master volume is normalized from 0 to 1, with 1.0 as unity. Live output uses CPAL; start at a comfortable system level. The ten-minute `make stress` workload requires a physical CoreAudio device. Physical audio acceptance remains subject to device availability.
 
@@ -98,6 +98,10 @@ The library exposes typed graph definitions, deterministic compilation, prealloc
 | M2.1 | Typed modular instrument graphs |
 | M2.2 | Subtractive synthesis and musical character |
 | M2.3 | Interactive instrument audition |
+| M2.4 | Performance responsiveness and playability |
+| M2.5 | Modulation and evolving sounds |
+| M2.6 | Declarative instrument definitions |
+| M2.7 | Musical reference instrument collection |
 | M3 | Compound instruments and musical systems |
 | M4 | Terminal workspace |
 | M5 | Tracker and pattern sequencing |
@@ -110,7 +114,10 @@ The roadmap is provisional. Each milestone receives a separate implementation sp
 
 - [Architecture](docs/architecture.md)
 - [Agent guidelines](AGENTS.md)
-- [Active milestone](docs/milestones/M2.3.md)
+- [M2.4 milestone specification](docs/milestones/M2.4.md)
+- [Audition user guide](docs/user/audition.md)
+- [M2.4 responsiveness and DSP notes](docs/dsp/rust-m2.4.md)
+- [Musical responsiveness architecture](docs/architecture/musical-responsiveness.md)
 - [M2.2 DSP and calibration notes](docs/dsp/m2.2.md)
 - [M2.1 modular graph notes](docs/dsp/modular-graph.md)
 - [Rust M1.R DSP and validation](docs/dsp/rust-m1r.md)

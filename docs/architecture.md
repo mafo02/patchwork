@@ -1,6 +1,6 @@
 # Architecture
 
-Status: Core-first Rust engine with typed modular graph and subtractive synthesis, M2.2.
+Status: Core-first Rust engine with typed modular graph, subtractive synthesis and limited interactive instrument audition, M2.3.
 
 ## 1. Architectural intent
 
@@ -74,6 +74,10 @@ Provides convenient access to musical capabilities.
 Responsible for argument parsing, loading definitions, invoking the engine and presenting results.
 
 The CLI contains no musical processing logic.
+
+### Instrument audition application (M2.3)
+
+Provides a focused Ratatui/Crossterm keyboard performance adapter around the existing engine. The app owns requested instrument selection, keyboard state, performance mode, octave, gate and volume controls. It displays the instrument and voice state acknowledged by the audio callback separately from the latest request. This is a limited audition view, not the M4 terminal workspace.
 
 ### Future terminal workspace
 
@@ -152,7 +156,7 @@ This domain performs bounded work and must not allocate, deallocate, block, log 
 
 ### Communication
 
-Use bounded nonblocking queues for live commands and telemetry where required.
+Use bounded nonblocking queues for live commands and telemetry where required. M2.3 uses separate 256-command and 32-observation SPSC rings; the UI is command producer/observation consumer, and the audio callback is command consumer/observation producer. The callback drains at most 64 commands at each callback boundary. A panic generation counter sits outside the queue so a saturated queue cannot prevent panic and stale queued commands cannot restart voices. Failed note releases request panic; observation overflow drops the newest report and increments an atomic counter. Instrument graphs and their 32-voice engines are compiled and prepared before stream creation; callback activation switches indices and uses a bounded 128-frame crossfade.
 
 Prepare and validate command payloads outside the callback.
 
@@ -218,8 +222,8 @@ Split into separate crates only when justified by actual dependency or ownership
 | WAV output | Hound |
 | Serialization | Serde |
 | Nonblocking transport | rtrb |
-| Future terminal rendering | Ratatui |
-| Future terminal events | Crossterm |
+| Limited M2.3 instrument audition | Ratatui and Crossterm |
+| Future M4 terminal workspace | Ratatui and Crossterm |
 
 Use compatible stable versions.
 
@@ -241,16 +245,16 @@ The intended views include:
 
 The existing visual mockups are design references, not implementation requirements.
 
-The terminal workspace must reuse the musical definitions and engine established by earlier milestones.
-
-Do not introduce terminal infrastructure before M4.
+The terminal workspace must reuse the musical definitions and engine established by earlier milestones. The limited M2.3 instrument audition is the only pre-M4 terminal interface; do not expand it into the full workspace before M4.
 
 ## 10. Roadmap
 
 - M0: Native audio feasibility, Zig.
 - M1: Interactive synthesis laboratory, Zig.
 - M1.R: Rust engine foundation.
-- M2: Modular synthesis and musical character.
+- M2.1: Typed modular instrument graphs.
+- M2.2: Subtractive synthesis and musical character.
+- M2.3: Interactive instrument audition.
 - M3: Compound instruments and musical systems.
 - M4: Terminal workspace.
 - M5: Tracker and pattern sequencing.

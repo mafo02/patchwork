@@ -32,7 +32,7 @@ Musical capabilities must be accessible through a programmatic library interface
 
 Use the CLI as a thin adapter for experimentation and validation.
 
-Do not introduce Ratatui, Crossterm or custom terminal infrastructure before the terminal workspace milestone.
+M2.3 permits Ratatui and Crossterm for the limited instrument audition application only. Do not expand that application into the full terminal workspace before M4, and do not add custom terminal infrastructure.
 
 Do not implement an interactive shell, scripting language or plugin framework unless explicitly specified.
 

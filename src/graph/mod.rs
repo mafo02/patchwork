@@ -1810,6 +1810,9 @@ impl GraphEngine {
     pub fn sample_clock(&self) -> u64 {
         self.clock
     }
+    pub fn sample_rate(&self) -> f32 {
+        self.sample_rate
+    }
     pub fn note_frequency(&self, note: u8) -> f32 {
         440.0 * 2.0_f32.powf((note as f32 - 69.0) / 12.0)
     }
@@ -2043,6 +2046,15 @@ impl GraphEngine {
                 slot.gate_off = u64::MAX;
                 instance.note_off()
             }
+        }
+    }
+    /// Immediately clears active and releasing voices without rewinding the engine clock.
+    /// Use after an outer output fade has reached silence.
+    pub fn panic_immediate(&mut self) {
+        for (slot, instance) in &mut self.voices {
+            *slot = VoiceSlot::default();
+            instance.reset();
+            instance.restore_parameters();
         }
     }
     pub fn reset(&mut self) {

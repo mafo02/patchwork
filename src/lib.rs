@@ -1,4 +1,5 @@
 //! Deterministic musical engine, independent of devices and presentation.
+pub mod audition;
 pub mod graph;
 use rustfft::{FftPlanner, num_complex::Complex};
 use serde::{Deserialize, Serialize};

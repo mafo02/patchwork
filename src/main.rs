@@ -1,4 +1,5 @@
 use clap::{Parser, Subcommand};
+mod audition_ui;
 use patchwork::{
     Engine, FFT_SIZE, NoteEvent, OscMode, Preset, Wave, analyze,
     dsp::{filter::TptSvf, noise::WhiteNoise},
@@ -226,6 +227,16 @@ enum Command {
         instrument: String,
         #[arg(long, default_value_t = 600)]
         seconds: u32,
+    },
+    Audition {
+        #[arg(long)]
+        instrument: Option<String>,
+        #[arg(long)]
+        preset: Option<String>,
+        #[arg(long, default_value_t = 0)]
+        octave: i8,
+        #[arg(long, default_value_t = 0.7)]
+        volume: f32,
     },
 }
 #[derive(Subcommand)]
@@ -916,6 +927,16 @@ fn run() -> Result<(), String> {
                     d.as_deref(),
                 )
             }
+        }
+        Command::Audition {
+            instrument,
+            preset,
+            octave,
+            volume,
+        } => {
+            let loaded = load_preset(preset.clone())?;
+            let preset_label = preset.map(|_| loaded.name.clone());
+            audition_ui::run_audition(loaded, preset_label, instrument, octave, volume)
         }
         Command::Analyze {
             note,

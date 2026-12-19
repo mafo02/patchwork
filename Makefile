@@ -43,6 +43,13 @@ test:
 	cargo run --release -- render --demo chorus-pad --output /tmp/patchwork-chorus-pad.wav
 	cargo run --release -- render --demo echo-tails --output /tmp/patchwork-echo-tails.wav
 	cargo run --release -- render --demo modulated-delay --output /tmp/patchwork-modulated-delay.wav
+	cargo run --release -- render --demo room-tour --output /tmp/patchwork-room-tour-a.wav
+	cargo run --release -- render --demo room-tour --output /tmp/patchwork-room-tour-b.wav
+	cmp /tmp/patchwork-room-tour-a.wav /tmp/patchwork-room-tour-b.wav
+	cargo run --release -- render --demo cathedral-pad --output /tmp/patchwork-cathedral-pad.wav
+	cargo run --release -- render --demo reverb-tails --output /tmp/patchwork-reverb-tails.wav
+	cargo run --release -- render --demo spatial-echoes --output /tmp/patchwork-spatial-echoes.wav
+	cargo run --release -- render --demo stereo-width --output /tmp/patchwork-stereo-width.wav
 	cargo run --release -- render --note A4 --volume 0.8 --output /tmp/patchwork-volume-override.wav
 	cargo run --release -- analyze --instrument foundation --note A4 --wave saw
 	cargo run --release -- presets validate soft-sine

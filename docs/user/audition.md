@@ -6,7 +6,7 @@ Start the live keyboard audition with:
 cargo run --release -- audition
 ```
 
-Use `--instrument velvet-circuit-chorus`, `--preset soft-sine`, `--octave 1` or `--volume 0.7` to choose an instrument, compatible preset, starting octave or master level. Arrow-key selection includes the M2.5 instruments, M2.6 stereo instruments, and M2.7 Velvet Circuit Chorus, Glass Tide Echo and Signal Drift Echo. Their effect memory and modulation are independent per instrument instance. There is no effects editing screen.
+Use `--instrument velvet-circuit-chamber`, `--preset soft-sine`, `--octave 1` or `--volume 0.7` to choose an instrument, compatible preset, starting octave or master level. Arrow-key selection includes the M2.5 instruments, M2.6 stereo instruments, the M2.7 Chorus and Delay references, and the M2.8 Velvet Circuit Chamber, Glass Tide Cathedral and Signal Drift Horizon. Their effect memory and modulation are independent per instrument instance. There is no effects editing screen.
 
 ## Play notes
 
@@ -62,6 +62,19 @@ cargo run --release -- bench-response --instrument glass-tide-echo --workload sa
 ```
 
 The CLI also supports `patchwork bench --instrument glass-tide-echo --voices 0 --populate-delay-history` to time an idle engine with a populated echo tail. Effects remain outside the polyphonic voice pool and master volume remains after the effects graph.
+
+## Reverb and spatial examples
+
+```sh
+cargo run --release -- play --demo room-tour
+cargo run --release -- play --demo cathedral-pad
+cargo run --release -- render --demo reverb-tails --output reverb-tails.wav
+cargo run --release -- play --demo spatial-echoes
+cargo run --release -- play --demo stereo-width
+cargo run --release -- reverb-analysis
+```
+
+The room tour runs the same phrase through three simultaneously prepared spaces, panned left, center and right. `stereo-width` feeds one chorus signal to width 0, 1 and 1.75 branches so narrowing and widening use identical source material. `reverb-tails` gates a note briefly and then renders silence so the graph's independent tail lifecycle is audible. Reverb parameters are prepared statically; audition does not expose effect editing.
 
 ## Stereo examples
 

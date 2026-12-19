@@ -1,15 +1,15 @@
 # Patchwork — project state
 
-Snapshot: 2026-12-19, M2.7 implemented and validated on local `main`.
+Snapshot: 2026-12-19, M2.8 implemented and validated offline on local `main`.
 
 This document is a lightweight coordination snapshot, not an implementation specification. Check the current repository before using it for milestone decisions.
 
 ## Current position
 
 - Repository: [mafo02/patchwork](https://github.com/mafo02/patchwork).
-- M2.7: implementation complete and validated; local commit on `main`, not pushed.
-- Acceptance: maintainer subjective musical acceptance is complete. Deterministic/offline validation and response comparisons are recorded below; formal CoreAudio hardware stress validation remains pending.
-- Next planned milestone: M2.8 — reverb and spatial processing.
+- M2.8: implementation complete; validation and measurements are recorded in [M2.8 engineering results](dsp/rust-m2.8.md). Changes are committed locally on `main`; the remote is unchanged.
+- Acceptance: automated and offline validation is complete. Maintainer subjective acceptance of the new reverb/spatial sounds and formal CoreAudio hardware stress validation remain pending.
+- Next planned milestone: M2.9 — dynamics and tonal processing.
 - Primary development and listening platform: macOS ARM64, Apple M1.
 - Technology: native Rust, Cargo, CPAL, Clap; Ratatui/Crossterm only for limited audition until M4. Consult the current pinned toolchain in the repository.
 
@@ -24,6 +24,7 @@ This document is a lightweight coordination snapshot, not an implementation spec
 | M2.5 | Per-voice modulation, typed control composition and evolving reference instruments. |
 | M2.6 | Atomic instrument definitions, independent stereo effect graphs, shared free-running modulation, serial/parallel routing and a pre-master output boundary. |
 | M2.7 | Preallocated fractional delay, stereo Delay/Chorus, independent effect tails and three reference instruments. |
+| M2.8 | Eight-line FDN reverb, diffusion, damping, predelay, early reflections, mid/side width, three reference instruments and offline demonstrations. |
 
 ## Current architecture
 
@@ -31,7 +32,7 @@ An atomic instrument combines a mono voice graph and optional stereo effects gra
 
 Signal flow: voice execution → calibrated polyphonic sum → stereo conversion → instrument effects graph → pre-master stereo output → engine-wide master output.
 
-The stereo graph ticks once per output frame even when no voices are active. It supports explicit mixers for parallel routing and rejects graph-level cycles. Ordinary note release continues instrument processing; hard panic and audition switching reset effect history after fade in O(1). Delay storage is preallocated, bounded to 16 MiB per graph, and accounted outside the polyphonic voice pool. Master gain and the final output ceiling are applied once, after any audition crossfade.
+The stereo graph ticks once per output frame even when no voices are active. It supports explicit mixers for parallel routing and rejects graph-level cycles. Ordinary note release continues instrument processing; hard panic and audition switching reset effect history after fade in O(1). Delay storage is preallocated, bounded to 16 MiB per graph, and accounted outside the polyphonic voice pool. M2.8 adds per-instance FDN reverberation and stateless mid/side width processing. Master gain and the final output ceiling are applied once, after any audition crossfade.
 
 ## M2.6 baseline and M2.7 validation
 
@@ -50,6 +51,14 @@ Key M2.6 finding addressed during M2.7: the response benchmark accidentally assi
 - Populated-history panic recovery simulation at 128/256 frames had zero deadline misses and max callbacks 53.75/57.04 μs. Glass Tide Echo `rapid-run` had 308 misses at 128 frames and 43 at 256 frames; its 256-frame p99 was 5.106 ms against a 5.333 ms simulated deadline. This is a paced simulation and indicates the Glass Tide voice graph is CPU-heavy under that event load.
 
 The maintainer has completed subjective musical acceptance. `system_profiler SPAudioDataType` returned an empty Devices list; live audition failed before stream startup with the CoreAudio backend message `An unknown error unknown to the coreaudio-rs API occurred`. Formal hardware stress validation remains pending. On a device host, validate stereo separation, feedback decay, effect tails, switching/panic, 64/128/256-frame audition and ten-minute stress.
+
+## M2.8 validation and acceptance
+
+- `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `cargo build --release`, `make test` and `git diff --check` were run for M2.8; detailed counts and characterization are in [M2.8 engineering results](dsp/rust-m2.8.md).
+- The corrected M2.7 48 kHz/256-frame release baseline was measured before implementation. The post-implementation three-run matrix includes 0/1/4/16/32 voices, memory, output levels, clipping and nonfinite counts. Existing effects paths remained within the 10% investigation threshold; reverb and width costs are measured separately.
+- Five new demonstrations rendered deterministically with no clipped or nonfinite samples. `reverb-analysis` characterized nominal RT60 from 0.5–12 seconds and frequency-dependent damping.
+- Paced response simulations cover 128- and 256-frame workloads. They establish callback timing and recovery behavior only; they do not prove physical callback deadlines or hardware underrun behavior.
+- Physical output acceptance is unavailable on this host: `system_profiler SPAudioDataType` reports an empty Devices list. Live audition, the ten-minute CoreAudio stress run and maintainer subjective acceptance of M2.8 remain outstanding.
 
 Suggested starting commands on the maintainer's Mac:
 

@@ -1,6 +1,6 @@
-# M1 DSP and validation notebook
+# DSP and validation notebook
 
-> This notebook preserves the original Zig M1 engineering record. Current Rust effect design and measurements are in [M2.7 delay/chorus notes](rust-m2.7.md), with primitive, Delay and Chorus details in [delay-line](delay-line.md), [delay](delay.md) and [chorus](chorus.md).
+> This notebook preserves the original Zig M1 engineering record. Current Rust reverb and spatial processing design, measurements, and acceptance status are in [M2.8 engineering results](rust-m2.8.md), with [reverb](reverb.md), [diffusion](diffusion.md) and [Stereo Width](stereo-width.md) implementation notes. M2.7 delay and chorus details remain in [M2.7 engineering results](rust-m2.7.md), [delay-line](delay-line.md), [Delay](delay.md) and [Chorus](chorus.md).
 
 ## Build and commands
 

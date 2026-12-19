@@ -1,6 +1,8 @@
 //! Prepared instrument-level stereo processing graphs.
 use crate::dsp::delay::FractionalDelayLine;
 use crate::dsp::modulation::{Lfo, LfoPolarity, LfoWaveform};
+use crate::dsp::reverb::{Reverb, ReverbConfig};
+use crate::dsp::stereo_width::StereoWidth;
 use std::collections::{BTreeSet, HashMap};
 
 pub const MAX_STEREO_MODULES: usize = 64;
@@ -58,6 +60,12 @@ pub enum StereoModuleKind {
         rate_hz: f32,
         phase_offset_cycles: f32,
         wet: f32,
+    },
+    Reverb {
+        config: ReverbConfig,
+    },
+    StereoWidth {
+        width: f32,
     },
 }
 #[derive(Clone, Debug)]
@@ -174,6 +182,14 @@ impl StereoGraphDef {
                 {
                     return Err(format!("invalid chorus settings in {}", m.id));
                 }
+                StereoModuleKind::Reverb { config } => config
+                    .validate(sample_rate)
+                    .map_err(|error| format!("invalid reverb settings in {}: {error}", m.id))?,
+                StereoModuleKind::StereoWidth { width }
+                    if !width.is_finite() || !(0.0..=2.0).contains(&width) =>
+                {
+                    return Err(format!("invalid stereo width in {}", m.id));
+                }
                 _ => {}
             }
         }
@@ -238,7 +254,10 @@ impl StereoGraphDef {
                 StereoModuleKind::Gain { .. } | StereoModuleKind::Balance { .. } => {
                     ins[i].iter().any(|&(port, _)| port == 0) && ins[i].len() <= 2
                 }
-                StereoModuleKind::Delay { .. } | StereoModuleKind::Chorus { .. } => {
+                StereoModuleKind::Delay { .. }
+                | StereoModuleKind::Chorus { .. }
+                | StereoModuleKind::Reverb { .. }
+                | StereoModuleKind::StereoWidth { .. } => {
                     ins[i].iter().any(|&(port, _)| port == 0) && ins[i].len() <= 2
                 }
                 StereoModuleKind::Output | StereoModuleKind::ControlScale { .. } => {
@@ -268,22 +287,29 @@ impl StereoGraphDef {
         if order.len() != self.modules.len() {
             return Err("stereo graph contains a cycle".into());
         }
-        let delay_bytes = self
-            .modules
-            .iter()
-            .try_fold(0usize, |total, module| {
-                let seconds = match module.kind {
-                    StereoModuleKind::Delay { max_seconds, .. } => Some(max_seconds),
-                    StereoModuleKind::Chorus { .. } => Some(0.040),
-                    _ => None,
-                };
-                let Some(seconds) = seconds else {
-                    return Some(total);
-                };
-                let frames = (seconds as f64 * sample_rate as f64).ceil() as usize + 2;
-                total.checked_add(frames.checked_mul(8)?)
-            })
-            .ok_or("effect delay memory estimate overflow")?;
+        let delay_bytes =
+            self.modules
+                .iter()
+                .try_fold(0usize, |total, module| -> Result<usize, String> {
+                    let seconds = match module.kind {
+                        StereoModuleKind::Delay { max_seconds, .. } => Some(max_seconds),
+                        StereoModuleKind::Chorus { .. } => Some(0.040),
+                        _ => None,
+                    };
+                    let extra = if let StereoModuleKind::Reverb { config } = module.kind {
+                        config.delay_storage_bytes(sample_rate)?
+                    } else if let Some(seconds) = seconds {
+                        let frames = (seconds as f64 * sample_rate as f64).ceil() as usize + 2;
+                        frames
+                            .checked_mul(8)
+                            .ok_or("effect delay memory estimate overflow")?
+                    } else {
+                        0
+                    };
+                    total
+                        .checked_add(extra)
+                        .ok_or_else(|| "effect delay memory estimate overflow".into())
+                })?;
         if delay_bytes > MAX_EFFECT_DELAY_BYTES {
             return Err("effect delay storage exceeds 16 MiB per graph".into());
         }
@@ -315,6 +341,9 @@ fn out_type(k: &StereoModuleKind) -> StereoPort {
         }
         StereoModuleKind::ControlScale { unit, .. } => StereoPort::Control(*unit),
         StereoModuleKind::Delay { .. } | StereoModuleKind::Chorus { .. } => StereoPort::Stereo,
+        StereoModuleKind::Reverb { .. } | StereoModuleKind::StereoWidth { .. } => {
+            StereoPort::Stereo
+        }
     }
 }
 fn in_type(k: &StereoModuleKind, p: u8) -> Result<StereoPort, String> {
@@ -328,6 +357,11 @@ fn in_type(k: &StereoModuleKind, p: u8) -> Result<StereoPort, String> {
         StereoModuleKind::Delay { .. } if p == 0 => Ok(StereoPort::Stereo),
         StereoModuleKind::Delay { .. } if p == 1 => Ok(StereoPort::Control(ControlUnit::Bipolar)),
         StereoModuleKind::Chorus { .. } if p == 0 => Ok(StereoPort::Stereo),
+        StereoModuleKind::Reverb { .. } if p == 0 => Ok(StereoPort::Stereo),
+        StereoModuleKind::StereoWidth { .. } if p == 0 => Ok(StereoPort::Stereo),
+        StereoModuleKind::StereoWidth { .. } if p == 1 => {
+            Ok(StereoPort::Control(ControlUnit::Unitless))
+        }
         StereoModuleKind::ControlScale { unit, .. } if p == 0 => Ok(StereoPort::Control(*unit)),
         _ => Err("invalid stereo graph input port".into()),
     }
@@ -427,9 +461,14 @@ enum Value {
     Stereo(f32, f32),
     Control(f32),
 }
+// Reverb owns fixed-size filter and work vectors inline. Keeping that concrete
+// state in the already-prepared state table avoids a per-module heap box.
+#[allow(clippy::large_enum_variant)]
 enum State {
     Empty,
     Lfo(Lfo),
+    Reverb(Reverb),
+    StereoWidth(StereoWidth),
     Delay {
         left: FractionalDelayLine,
         right: FractionalDelayLine,
@@ -453,12 +492,18 @@ impl State {
                 right: FractionalDelayLine::new(0.040, sr)?,
                 phase: 0.0,
             }),
+            StereoModuleKind::Reverb { config } => Ok(Self::Reverb(Reverb::new(*config, sr)?)),
+            StereoModuleKind::StereoWidth { width } => {
+                Ok(Self::StereoWidth(StereoWidth::new(*width)?))
+            }
             _ => Ok(Self::Empty),
         }
     }
     fn reset(&mut self) {
         match self {
             Self::Lfo(lfo) => *lfo = Lfo::default(),
+            Self::Reverb(reverb) => reverb.reset(),
+            Self::StereoWidth(_) => {}
             Self::Delay { left, right } | Self::Chorus { left, right, .. } => {
                 left.reset();
                 right.reset();
@@ -609,6 +654,23 @@ impl StereoGraphInstance {
                     };
                     Value::Stereo(l * (1.0 - wet) + cl * wet, r * (1.0 - wet) + cr * wet)
                 }
+                StereoModuleKind::Reverb { .. } => {
+                    let input = self.stereo(i, 0);
+                    let output = match &mut self.states[i] {
+                        State::Reverb(reverb) => reverb.process_frame(input),
+                        _ => input,
+                    };
+                    Value::Stereo(output.0, output.1)
+                }
+                StereoModuleKind::StereoWidth { .. } => {
+                    let (left, right) = self.stereo(i, 0);
+                    let control = (self.graph.inputs[i].len() > 1).then(|| self.control(i, 1));
+                    let output = match &self.states[i] {
+                        State::StereoWidth(width) => width.process(left, right, control),
+                        _ => (left, right),
+                    };
+                    Value::Stereo(output.0, output.1)
+                }
             };
             self.values[i] = match value {
                 Value::Stereo(l, r) if !l.is_finite() || !r.is_finite() => {
@@ -672,6 +734,7 @@ impl StereoGraphInstance {
                         (left.capacity_frames() + right.capacity_frames())
                             * std::mem::size_of::<f32>()
                     }
+                    State::Reverb(reverb) => reverb.delay_storage_bytes(),
                     _ => 0,
                 })
                 .sum::<usize>()
@@ -992,7 +1055,9 @@ mod tests {
 
     #[test]
     fn minimum_delay_is_exactly_one_sample_across_supported_rates() {
-        for sample_rate in [8_000.0, 44_100.0, 48_000.0, 96_000.0, 192_000.0, 384_000.0] {
+        for sample_rate in [
+            8_000.0, 8_014.0, 44_100.0, 48_000.0, 96_000.0, 192_000.0, 384_000.0,
+        ] {
             let one_sample_seconds = 1.0 / sample_rate;
             let definition = graph(
                 vec![
@@ -1052,6 +1117,122 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn m28_reference_and_demo_effect_graphs_compile_and_account_for_storage() {
+        let names = [
+            "velvet-circuit-chamber",
+            "glass-tide-cathedral",
+            "signal-drift-horizon",
+            "room-tour",
+            "stereo-width-demo",
+            "bench-reverb",
+            "bench-width",
+            "bench-chorus-reverb",
+            "bench-delay-reverb",
+        ];
+        for name in names {
+            let definition = super::super::stereo_effect_graph(name).unwrap();
+            let compiled = definition.compile(48_000.0).unwrap();
+            let expected_delay_bytes = compiled
+                .modules()
+                .iter()
+                .map(|module| match module.kind {
+                    StereoModuleKind::Reverb { config } => {
+                        config.delay_storage_bytes(48_000.0).unwrap()
+                    }
+                    StereoModuleKind::Delay { max_seconds, .. } => {
+                        ((max_seconds as f64 * 48_000.0_f64).ceil() as usize + 2) * 8
+                    }
+                    StereoModuleKind::Chorus { .. } => {
+                        ((0.040_f64 * 48_000.0).ceil() as usize + 2) * 8
+                    }
+                    _ => 0,
+                })
+                .sum::<usize>();
+            assert_eq!(compiled.delay_bytes, expected_delay_bytes, "{name}");
+            let mut instance = compiled.instantiate();
+            for frame in 0..8_000 {
+                let input = if frame == 0 { (0.5, -0.5) } else { (0.0, 0.0) };
+                let output = instance.process_frame(input);
+                assert!(output.0.is_finite() && output.1.is_finite(), "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn width_control_is_typed_unitless_and_optional() {
+        let definition = graph(
+            vec![
+                node("in", StereoModuleKind::Input),
+                node(
+                    "amount",
+                    StereoModuleKind::Constant {
+                        value: 0.5,
+                        unit: ControlUnit::Unitless,
+                    },
+                ),
+                node("width", StereoModuleKind::StereoWidth { width: 2.0 }),
+                node("out", StereoModuleKind::Output),
+            ],
+            vec![
+                route("in", "width", 0),
+                route("amount", "width", 1),
+                route("width", "out", 0),
+            ],
+            "out",
+        );
+        let mut instance = definition.compile(48_000.0).unwrap().instantiate();
+        assert_eq!(instance.process_frame((0.8, 0.2)), (0.8, 0.2));
+
+        let wrong_unit = graph(
+            vec![
+                node("in", StereoModuleKind::Input),
+                node(
+                    "amount",
+                    StereoModuleKind::Constant {
+                        value: 0.5,
+                        unit: ControlUnit::Bipolar,
+                    },
+                ),
+                node("width", StereoModuleKind::StereoWidth { width: 1.0 }),
+                node("out", StereoModuleKind::Output),
+            ],
+            vec![
+                route("in", "width", 0),
+                route("amount", "width", 1),
+                route("width", "out", 0),
+            ],
+            "out",
+        );
+        assert!(wrong_unit.compile(48_000.0).is_err());
+    }
+
+    #[test]
+    fn reverb_aggregate_storage_limit_covers_multiple_module_instances() {
+        let config = crate::dsp::reverb::ReverbConfig {
+            room_size: 2.0,
+            rt60_seconds: 12.0,
+            damping_cutoff_hz: 18_000.0,
+            damping_enabled: true,
+            diffusion: 1.0,
+            predelay_ms: 150.0,
+            early_late_balance: 0.5,
+            wet: 1.0,
+        };
+        let mut modules = vec![node("in", StereoModuleKind::Input)];
+        let mut edges = Vec::new();
+        let mut previous = "in".to_string();
+        for index in 0..14 {
+            let id = format!("reverb-{index}");
+            modules.push(node(&id, StereoModuleKind::Reverb { config }));
+            edges.push(route(&previous, &id, 0));
+            previous = id;
+        }
+        modules.push(node("out", StereoModuleKind::Output));
+        edges.push(route(&previous, "out", 0));
+        assert!(graph(modules, edges, "out").compile(384_000.0).is_err());
     }
 
     #[test]
@@ -1133,36 +1314,46 @@ mod tests {
     #[test]
     fn effect_render_is_block_partition_independent_at_supported_rates() {
         for sample_rate in [44_100.0, 48_000.0, 96_000.0] {
-            let definition = super::super::reference_instruments(&crate::Preset::default())
-                .into_iter()
-                .find(|(name, _)| *name == "glass-tide")
-                .unwrap()
-                .1;
-            let prepared = super::super::InstrumentDefinition {
-                id: "glass-tide-echo".into(),
-                voice_graph: definition,
-                effects_graph: super::super::stereo_effect_graph("glass-tide-echo"),
-            }
-            .prepare(sample_rate)
-            .unwrap();
-            let mut reference = prepared.instantiate(sample_rate, 0.7).unwrap();
-            reference.note_on(60, None).unwrap();
-            let frames = (sample_rate as usize * 3 / 5).min(60_000);
-            let mut expected = vec![0.0; frames * 2];
-            reference.render_pre_master(&mut expected).unwrap();
-            for block in [1, 64, 128, 256, 512] {
-                let mut engine = prepared.instantiate(sample_rate, 0.7).unwrap();
-                engine.note_on(60, None).unwrap();
-                let mut actual = vec![0.0; frames * 2];
-                let mut offset = 0;
-                while offset < frames {
-                    let count = block.min(frames - offset);
-                    engine
-                        .render_pre_master(&mut actual[offset * 2..(offset + count) * 2])
-                        .unwrap();
-                    offset += count;
+            for (name, voice_name) in [
+                ("glass-tide-echo", "glass-tide"),
+                ("velvet-circuit-chamber", "velvet-circuit"),
+                ("glass-tide-cathedral", "glass-tide"),
+                ("signal-drift-horizon", "signal-drift"),
+            ] {
+                let definition = super::super::reference_instruments(&crate::Preset::default())
+                    .into_iter()
+                    .find(|(candidate, _)| *candidate == voice_name)
+                    .unwrap()
+                    .1;
+                let prepared = super::super::InstrumentDefinition {
+                    id: name.into(),
+                    voice_graph: definition,
+                    effects_graph: super::super::stereo_effect_graph(name),
                 }
-                assert_eq!(actual, expected, "rate={sample_rate} block={block}");
+                .prepare(sample_rate)
+                .unwrap();
+                let mut reference = prepared.instantiate(sample_rate, 0.7).unwrap();
+                reference.note_on(60, None).unwrap();
+                let frames = (sample_rate as usize * 3 / 5).min(60_000);
+                let mut expected = vec![0.0; frames * 2];
+                reference.render_pre_master(&mut expected).unwrap();
+                for block in [1, 64, 128, 256, 512] {
+                    let mut engine = prepared.instantiate(sample_rate, 0.7).unwrap();
+                    engine.note_on(60, None).unwrap();
+                    let mut actual = vec![0.0; frames * 2];
+                    let mut offset = 0;
+                    while offset < frames {
+                        let count = block.min(frames - offset);
+                        engine
+                            .render_pre_master(&mut actual[offset * 2..(offset + count) * 2])
+                            .unwrap();
+                        offset += count;
+                    }
+                    assert_eq!(
+                        actual, expected,
+                        "rate={sample_rate} block={block} instrument={name}"
+                    );
+                }
             }
         }
     }

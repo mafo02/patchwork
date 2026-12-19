@@ -1845,6 +1845,9 @@ pub fn reference_instruments(preset: &crate::Preset) -> Vec<(&'static str, Graph
     let tremor_stereo = tremor.clone();
     let glass_tide_echo = glass_tide.clone();
     let signal_drift_echo = signal_drift.clone();
+    let velvet_circuit_chamber = velvet_circuit.clone();
+    let glass_tide_cathedral = glass_tide.clone();
+    let signal_drift_horizon = signal_drift.clone();
     vec![
         ("baseline", baseline),
         ("twin", twin),
@@ -1863,11 +1866,15 @@ pub fn reference_instruments(preset: &crate::Preset) -> Vec<(&'static str, Graph
         ("velvet-circuit-chorus", velvet_circuit.clone()),
         ("glass-tide-echo", glass_tide_echo),
         ("signal-drift-echo", signal_drift_echo),
+        ("velvet-circuit-chamber", velvet_circuit_chamber),
+        ("glass-tide-cathedral", glass_tide_cathedral),
+        ("signal-drift-horizon", signal_drift_horizon),
     ]
 }
 
 /// Shared stereo movement or parallel dry/processed graph used by atomic references.
 pub fn stereo_effect_graph(name: &str) -> Option<stereo::StereoGraphDef> {
+    use crate::dsp::reverb::ReverbConfig;
     use stereo::{
         ControlUnit as U, StereoConnection as C, StereoGraphDef as G, StereoModule as M,
         StereoModuleKind as K,
@@ -1876,6 +1883,24 @@ pub fn stereo_effect_graph(name: &str) -> Option<stereo::StereoGraphDef> {
         from: from.into(),
         to: to.into(),
         input,
+    };
+    let room = |room_size,
+                rt60_seconds,
+                damping_cutoff_hz,
+                diffusion,
+                predelay_ms,
+                early_late_balance,
+                wet| {
+        ReverbConfig {
+            room_size,
+            rt60_seconds,
+            damping_cutoff_hz,
+            damping_enabled: true,
+            diffusion,
+            predelay_ms,
+            early_late_balance,
+            wet,
+        }
     };
     let modules = if name == "velvet-circuit-chorus" {
         vec![
@@ -1980,6 +2005,326 @@ pub fn stereo_effect_graph(name: &str) -> Option<stereo::StereoGraphDef> {
                 kind: K::Output,
             },
         ]
+    } else if name == "velvet-circuit-chamber" {
+        vec![
+            M {
+                id: "input".into(),
+                kind: K::Input,
+            },
+            M {
+                id: "chorus".into(),
+                kind: K::Chorus {
+                    base_ms: 18.0,
+                    depth_ms: 2.5,
+                    rate_hz: 0.35,
+                    phase_offset_cycles: 0.25,
+                    wet: 0.35,
+                },
+            },
+            M {
+                id: "reverb".into(),
+                kind: K::Reverb {
+                    config: room(0.8, 1.8, 5_500.0, 0.75, 12.0, 0.65, 0.25),
+                },
+            },
+            M {
+                id: "width".into(),
+                kind: K::StereoWidth { width: 1.15 },
+            },
+            M {
+                id: "output".into(),
+                kind: K::Output,
+            },
+        ]
+    } else if name == "glass-tide-cathedral" {
+        vec![
+            M {
+                id: "input".into(),
+                kind: K::Input,
+            },
+            M {
+                id: "reverb".into(),
+                kind: K::Reverb {
+                    config: room(1.7, 7.0, 4_200.0, 0.9, 45.0, 0.85, 1.0),
+                },
+            },
+            M {
+                id: "width".into(),
+                kind: K::StereoWidth { width: 1.25 },
+            },
+            M {
+                id: "mix".into(),
+                kind: K::Mixer {
+                    gains: vec![0.65, 0.35],
+                },
+            },
+            M {
+                id: "output".into(),
+                kind: K::Output,
+            },
+        ]
+    } else if name == "signal-drift-horizon" {
+        vec![
+            M {
+                id: "input".into(),
+                kind: K::Input,
+            },
+            M {
+                id: "send".into(),
+                kind: K::Balance { position: -1.0 },
+            },
+            M {
+                id: "clock".into(),
+                kind: K::Lfo {
+                    rate_hz: 0.19,
+                    waveform: crate::dsp::modulation::LfoWaveform::Sine,
+                    polarity: crate::dsp::modulation::LfoPolarity::Bipolar,
+                },
+            },
+            M {
+                id: "depth".into(),
+                kind: K::ControlScale {
+                    scale: 1.0,
+                    offset: 0.0,
+                    unit: U::Bipolar,
+                },
+            },
+            M {
+                id: "delay".into(),
+                kind: K::Delay {
+                    left_seconds: 0.33,
+                    right_seconds: 0.33,
+                    max_seconds: 0.36,
+                    feedback: 0.55,
+                    wet: 1.0,
+                    cross_channel: true,
+                    modulation_depth_seconds: 0.008,
+                },
+            },
+            M {
+                id: "reverb".into(),
+                kind: K::Reverb {
+                    config: room(1.3, 3.5, 6_500.0, 0.8, 25.0, 0.75, 0.30),
+                },
+            },
+            M {
+                id: "width".into(),
+                kind: K::StereoWidth { width: 1.25 },
+            },
+            M {
+                id: "output".into(),
+                kind: K::Output,
+            },
+        ]
+    } else if name == "room-tour" {
+        vec![
+            M {
+                id: "input".into(),
+                kind: K::Input,
+            },
+            M {
+                id: "small-reverb".into(),
+                kind: K::Reverb {
+                    config: room(0.65, 0.8, 8_000.0, 0.55, 5.0, 0.55, 0.7),
+                },
+            },
+            M {
+                id: "small-pan".into(),
+                kind: K::Balance { position: -0.72 },
+            },
+            M {
+                id: "medium-reverb".into(),
+                kind: K::Reverb {
+                    config: room(1.0, 2.2, 6_500.0, 0.75, 18.0, 0.7, 0.7),
+                },
+            },
+            M {
+                id: "medium-pan".into(),
+                kind: K::Balance { position: 0.0 },
+            },
+            M {
+                id: "large-reverb".into(),
+                kind: K::Reverb {
+                    config: room(1.65, 5.0, 4_800.0, 0.9, 35.0, 0.82, 0.7),
+                },
+            },
+            M {
+                id: "large-pan".into(),
+                kind: K::Balance { position: 0.72 },
+            },
+            M {
+                id: "mix".into(),
+                kind: K::Mixer {
+                    gains: vec![0.34, 0.34, 0.34],
+                },
+            },
+            M {
+                id: "output".into(),
+                kind: K::Output,
+            },
+        ]
+    } else if name == "stereo-width-demo" {
+        vec![
+            M {
+                id: "input".into(),
+                kind: K::Input,
+            },
+            M {
+                id: "chorus".into(),
+                kind: K::Chorus {
+                    base_ms: 18.0,
+                    depth_ms: 2.5,
+                    rate_hz: 0.35,
+                    phase_offset_cycles: 0.25,
+                    wet: 0.65,
+                },
+            },
+            M {
+                id: "narrow".into(),
+                kind: K::StereoWidth { width: 0.0 },
+            },
+            M {
+                id: "narrow-pan".into(),
+                kind: K::Balance { position: -0.72 },
+            },
+            M {
+                id: "normal".into(),
+                kind: K::StereoWidth { width: 1.0 },
+            },
+            M {
+                id: "normal-pan".into(),
+                kind: K::Balance { position: 0.0 },
+            },
+            M {
+                id: "wide".into(),
+                kind: K::StereoWidth { width: 1.75 },
+            },
+            M {
+                id: "wide-pan".into(),
+                kind: K::Balance { position: 0.72 },
+            },
+            M {
+                id: "mix".into(),
+                kind: K::Mixer {
+                    gains: vec![0.34, 0.34, 0.34],
+                },
+            },
+            M {
+                id: "output".into(),
+                kind: K::Output,
+            },
+        ]
+    } else if name == "bench-reverb" {
+        vec![
+            M {
+                id: "input".into(),
+                kind: K::Input,
+            },
+            M {
+                id: "reverb".into(),
+                kind: K::Reverb {
+                    config: room(1.0, 2.0, 6_000.0, 0.7, 12.0, 0.7, 0.5),
+                },
+            },
+            M {
+                id: "output".into(),
+                kind: K::Output,
+            },
+        ]
+    } else if name == "bench-width" {
+        vec![
+            M {
+                id: "input".into(),
+                kind: K::Input,
+            },
+            M {
+                id: "width".into(),
+                kind: K::StereoWidth { width: 1.5 },
+            },
+            M {
+                id: "output".into(),
+                kind: K::Output,
+            },
+        ]
+    } else if name == "bench-chorus-reverb" {
+        vec![
+            M {
+                id: "input".into(),
+                kind: K::Input,
+            },
+            M {
+                id: "chorus".into(),
+                kind: K::Chorus {
+                    base_ms: 18.0,
+                    depth_ms: 2.5,
+                    rate_hz: 0.35,
+                    phase_offset_cycles: 0.25,
+                    wet: 0.35,
+                },
+            },
+            M {
+                id: "reverb".into(),
+                kind: K::Reverb {
+                    config: room(1.0, 2.0, 6_000.0, 0.7, 12.0, 0.7, 0.5),
+                },
+            },
+            M {
+                id: "output".into(),
+                kind: K::Output,
+            },
+        ]
+    } else if name == "bench-delay" {
+        vec![
+            M {
+                id: "input".into(),
+                kind: K::Input,
+            },
+            M {
+                id: "delay".into(),
+                kind: K::Delay {
+                    left_seconds: 0.12,
+                    right_seconds: 0.18,
+                    max_seconds: 0.2,
+                    feedback: 0.35,
+                    wet: 0.5,
+                    cross_channel: true,
+                    modulation_depth_seconds: 0.0,
+                },
+            },
+            M {
+                id: "output".into(),
+                kind: K::Output,
+            },
+        ]
+    } else if name == "bench-delay-reverb" {
+        vec![
+            M {
+                id: "input".into(),
+                kind: K::Input,
+            },
+            M {
+                id: "delay".into(),
+                kind: K::Delay {
+                    left_seconds: 0.12,
+                    right_seconds: 0.18,
+                    max_seconds: 0.2,
+                    feedback: 0.35,
+                    wet: 0.5,
+                    cross_channel: true,
+                    modulation_depth_seconds: 0.0,
+                },
+            },
+            M {
+                id: "reverb".into(),
+                kind: K::Reverb {
+                    config: room(1.0, 2.0, 6_000.0, 0.7, 12.0, 0.7, 0.5),
+                },
+            },
+            M {
+                id: "output".into(),
+                kind: K::Output,
+            },
+        ]
     } else if name == "velvet-circuit-stereo" {
         vec![
             M {
@@ -2075,7 +2420,94 @@ pub fn stereo_effect_graph(name: &str) -> Option<stereo::StereoGraphDef> {
     } else {
         return None;
     };
-    let connections = if name == "velvet-circuit-chorus" || name == "glass-tide-echo" {
+    let connections = if name == "velvet-circuit-chamber" {
+        vec![
+            c("input", "chorus", 0),
+            c("chorus", "reverb", 0),
+            c("reverb", "width", 0),
+            c("width", "output", 0),
+        ]
+    } else if name == "glass-tide-cathedral" {
+        vec![
+            c("input", "reverb", 0),
+            c("reverb", "width", 0),
+            c("input", "mix", 0),
+            c("width", "mix", 1),
+            c("mix", "output", 0),
+        ]
+    } else if name == "signal-drift-horizon" {
+        vec![
+            c("input", "send", 0),
+            c("send", "delay", 0),
+            c("clock", "depth", 0),
+            c("depth", "delay", 1),
+            c("delay", "reverb", 0),
+            c("reverb", "width", 0),
+            c("width", "output", 0),
+        ]
+    } else if name == "room-tour" {
+        vec![
+            c("input", "small-reverb", 0),
+            c("small-reverb", "small-pan", 0),
+            c("input", "medium-reverb", 0),
+            c("medium-reverb", "medium-pan", 0),
+            c("input", "large-reverb", 0),
+            c("large-reverb", "large-pan", 0),
+            c("small-pan", "mix", 0),
+            c("medium-pan", "mix", 1),
+            c("large-pan", "mix", 2),
+            c("mix", "output", 0),
+        ]
+    } else if name == "stereo-width-demo" {
+        vec![
+            c("input", "chorus", 0),
+            c("chorus", "narrow", 0),
+            c("chorus", "normal", 0),
+            c("chorus", "wide", 0),
+            c("narrow", "narrow-pan", 0),
+            c("normal", "normal-pan", 0),
+            c("wide", "wide-pan", 0),
+            c("narrow-pan", "mix", 0),
+            c("normal-pan", "mix", 1),
+            c("wide-pan", "mix", 2),
+            c("mix", "output", 0),
+        ]
+    } else if matches!(name, "bench-reverb" | "bench-width") {
+        vec![
+            c(
+                "input",
+                if name == "bench-reverb" {
+                    "reverb"
+                } else {
+                    "width"
+                },
+                0,
+            ),
+            c(
+                if name == "bench-reverb" {
+                    "reverb"
+                } else {
+                    "width"
+                },
+                "output",
+                0,
+            ),
+        ]
+    } else if name == "bench-chorus-reverb" {
+        vec![
+            c("input", "chorus", 0),
+            c("chorus", "reverb", 0),
+            c("reverb", "output", 0),
+        ]
+    } else if name == "bench-delay" {
+        vec![c("input", "delay", 0), c("delay", "output", 0)]
+    } else if name == "bench-delay-reverb" {
+        vec![
+            c("input", "delay", 0),
+            c("delay", "reverb", 0),
+            c("reverb", "output", 0),
+        ]
+    } else if name == "velvet-circuit-chorus" || name == "glass-tide-echo" {
         vec![
             c(
                 "input",

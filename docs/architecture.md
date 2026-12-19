@@ -1,6 +1,6 @@
 # Architecture
 
-Status: Core-first Rust engine with typed voice and instrument stereo graphs, responsive audition and independent instrument/master lifecycles, M2.7 time-domain effects.
+Status: Core-first Rust engine with typed voice and instrument stereo graphs, responsive audition and independent instrument/master lifecycles, M2.8 reverb and spatial processing.
 
 ## 1. Architectural intent
 
@@ -142,6 +142,8 @@ Each sample frame sums the calibrated mono voices and duplicates the sum to left
 The graph includes stereo gain, center-unity balance, mixer, Delay and Chorus modules. Delay uses one preallocated circular line per channel, supports independent or cross-channel feedback up to 0.95 and optional bipolar time modulation. Chorus uses two independently stored lines and a shared per-instance LFO with a configurable phase offset. Both use linear fractional interpolation and tick once per sample even when voices are idle. Aggregate delay storage is validated against 16 MiB per graph before runtime allocation. Resets invalidate history in O(1), so callback panic does not clear large arrays. Balance uses the linear law `L' = L * (1 - max(p, 0))`, `R' = R * (1 + min(p, 0))`; center preserves both channels at unity, while endpoints mute the opposite channel. Shared controls use the sample-clock LFO and explicit bipolar/unitless units.
 
 Instrument output is a pre-master stereo signal. `MasterOutput` applies smoothed user volume once, measures actual channel samples, replaces non-finite results and enforces the final ±0.95 ceiling. In audition, the old/new instrument pre-master outputs are crossfaded before this one master stage. The compatibility `Engine::render` API uses the same master processor for standalone/offline output. Hard panic clears instrument effects state after fade; ordinary note release continues to render the instrument graph through silence. Delay/chorus buffers belong to each instrument instance, are independent of voice count and appear in runtime/audition-bank estimates. A prepared effect graph rejects an engine sample rate different from its compile rate.
+
+M2.8 adds typed `Reverb` and `StereoWidth` nodes to this same graph. Each Reverb instance prepares four input all-pass stages, eight FDN delay lines, two early-reflection histories and optional stereo pre-delay lines. An orthogonally normalized 8-point Hadamard transform couples the feedback lines; per-line RT60 coefficients and one-pole damping are precomputed. The node advances once per instrument frame, including after voices become idle. Delay-line storage from Delay, Chorus, diffusion, reflections, pre-delay and FDN shares the existing 16 MiB graph cap. Panic invalidates histories in constant work per line and zeros damping state. Stereo Width is a stateless mid/side transform and can receive an optional Unitless control. Details and characterization are in [M2.8 DSP results](dsp/rust-m2.8.md).
 
 ### Composition principles
 

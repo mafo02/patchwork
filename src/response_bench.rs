@@ -89,6 +89,15 @@ fn prepare_instrument_bank(
                     &mut module.kind
                 {
                     *max_seconds = 2.0;
+                } else if let patchwork::graph::stereo::StereoModuleKind::Reverb { config } =
+                    &mut module.kind
+                {
+                    config.room_size = 2.0;
+                    config.rt60_seconds = 12.0;
+                    config.diffusion = 1.0;
+                    config.predelay_ms = 150.0;
+                    config.early_late_balance = 0.5;
+                    config.wet = 1.0;
                 }
             }
         }
@@ -131,6 +140,7 @@ pub struct WorkloadReport {
     pub scheduled_commands: usize,
     pub synthetic_ui_frames: u64,
     pub delay_history_prepopulated: bool,
+    pub reverb_history_prepopulated: bool,
     pub maximum_delay_capacity_seconds: Option<f32>,
 }
 
@@ -267,6 +277,29 @@ pub fn run_response_benchmark(
         .iter()
         .position(|(name, _)| *name == instrument_name)
         .ok_or_else(|| format!("unknown instrument {instrument_name}"))?;
+    let (has_delay, has_reverb) = patchwork::graph::stereo_effect_graph(instrument_name)
+        .map(|graph| {
+            graph
+                .modules
+                .into_iter()
+                .fold((false, false), |(delay, reverb), module| {
+                    (
+                        delay
+                            || matches!(
+                                module.kind,
+                                patchwork::graph::stereo::StereoModuleKind::Delay { .. }
+                            ),
+                        reverb
+                            || matches!(
+                                module.kind,
+                                patchwork::graph::stereo::StereoModuleKind::Reverb { .. }
+                            ),
+                    )
+                })
+        })
+        .unwrap_or((false, false));
+    let delay_history_prepopulated = populate_delay_history && has_delay;
+    let reverb_history_prepopulated = populate_delay_history && has_reverb;
     let (names, mut engines) = prepare_instrument_bank(
         &preset,
         RESPONSE_SAMPLE_RATE as f32,
@@ -315,7 +348,8 @@ pub fn run_response_benchmark(
             output,
             names,
             json_output,
-            populate_delay_history,
+            delay_history_prepopulated,
+            reverb_history_prepopulated,
         );
     }
 
@@ -439,8 +473,9 @@ pub fn run_response_benchmark(
         client.observation_drops(),
         audio.timing_drops(),
         audio_report,
-        populate_delay_history,
-        populate_delay_history.then_some(2.0),
+        delay_history_prepopulated,
+        reverb_history_prepopulated,
+        delay_history_prepopulated.then_some(2.0),
     );
     output_report(&report, json_output)?;
     Ok(report)
@@ -636,6 +671,7 @@ fn saturation_report(
     _names: Vec<&str>,
     json_output: Option<&std::path::Path>,
     delay_history_prepopulated: bool,
+    reverb_history_prepopulated: bool,
 ) -> Result<ResponseReport, String> {
     let start = Instant::now();
     let mut published = 0_u64;
@@ -719,7 +755,8 @@ fn saturation_report(
             recovered_after_panic: Some(recovered && audio.active_voices() == 0),
         },
         delay_history_prepopulated,
-        delay_history_prepopulated.then_some(2.0),
+        reverb_history_prepopulated,
+        (delay_history_prepopulated).then_some(2.0),
     );
     output_report(&report, json_output)?;
     Ok(report)
@@ -842,6 +879,7 @@ fn make_report(
     timing_sample_drops: u64,
     audio_statistics: AudioReport,
     delay_history_prepopulated: bool,
+    reverb_history_prepopulated: bool,
     maximum_delay_capacity_seconds: Option<f32>,
 ) -> ResponseReport {
     ResponseReport {
@@ -870,6 +908,7 @@ fn make_report(
             scheduled_commands,
             synthetic_ui_frames,
             delay_history_prepopulated,
+            reverb_history_prepopulated,
             maximum_delay_capacity_seconds,
         },
         command_counts,

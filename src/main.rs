@@ -214,6 +214,7 @@ enum Command {
         #[arg(long, default_value = "saw")]
         wave: String,
     },
+    ReverbAnalysis,
     Presets {
         #[command(subcommand)]
         cmd: PresetCommand,
@@ -230,6 +231,9 @@ enum Command {
         voices: u8,
         #[arg(long, default_value_t = false)]
         populate_delay_history: bool,
+        /// Continue rendering silent Reverb input for this many seconds after the warmup tail.
+        #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u32).range(0..=120))]
+        silent_tail_decay_seconds: u32,
     },
     Spectral,
     Stress {
@@ -298,6 +302,9 @@ fn make_engine(
             Some("chorus-pad") => "velvet-circuit-chorus",
             Some("delay-tour" | "echo-tails") => "glass-tide-echo",
             Some("ping-pong" | "modulated-delay") => "signal-drift-echo",
+            Some("room-tour" | "stereo-width") => "velvet-circuit",
+            Some("cathedral-pad" | "reverb-tails") => "glass-tide-cathedral",
+            Some("spatial-echoes") => "signal-drift-horizon",
             Some("modulation-tour" | "evolving-pad") => "velvet-circuit-ii",
             Some("delayed-vibrato" | "pulse-width-sweep") => "sid-ghost",
             Some("random-steps") => "signal-drift",
@@ -324,10 +331,15 @@ fn make_engine(
             .ok_or_else(|| format!("unknown instrument {instrument}; see `instruments list`"))?
             .1
     };
+    let effects_name = match demo_name {
+        Some("room-tour") => "room-tour",
+        Some("stereo-width") => "stereo-width-demo",
+        _ => instrument,
+    };
     let definition = patchwork::graph::InstrumentDefinition {
         id: instrument.to_string(),
         voice_graph: graph,
-        effects_graph: patchwork::graph::stereo_effect_graph(instrument),
+        effects_graph: patchwork::graph::stereo_effect_graph(effects_name),
     };
     definition
         .prepare(sr as f32)?
@@ -710,8 +722,13 @@ fn demo(name: &str, sr: u32) -> Result<(Vec<NoteEvent>, f32), String> {
         }).collect(),
         "delay-tour" => [60, 67, 64, 72, 67, 60].iter().enumerate().map(|(i,&note)|NoteEvent{sample:i as u64*sr as u64*2/3,note,on:true,velocity:0.82,gate_frames:sr as u64/3}).collect(),
         "echo-tails" => vec![NoteEvent{sample:0,note:60,on:true,velocity:0.9,gate_frames:sr as u64*4/5}],
+        "room-tour" => [(0, 60), (1, 67), (2, 64), (3, 72), (4, 67), (5, 60)].iter().map(|(second, note)| NoteEvent { sample: *second as u64 * sr as u64, note: *note, on: true, velocity: 0.78, gate_frames: sr as u64 * 4 / 5 }).collect(),
+        "cathedral-pad" => [48, 55, 60, 64].iter().map(|note| NoteEvent { sample: 0, note: *note, on: true, velocity: 0.68, gate_frames: sr as u64 * 12 }).collect(),
+        "reverb-tails" => vec![NoteEvent { sample: 0, note: 60, on: true, velocity: 0.8, gate_frames: sr as u64 * 3 / 5 }],
+        "spatial-echoes" => [(0, 60), (2, 64), (4, 67), (6, 72), (8, 67), (10, 64)].iter().map(|(second, note)| NoteEvent { sample: *second as u64 * sr as u64, note: *note, on: true, velocity: 0.78, gate_frames: sr as u64 }).collect(),
+        "stereo-width" => [48, 55, 60, 64].iter().map(|note| NoteEvent { sample: 0, note: *note, on: true, velocity: 0.68, gate_frames: sr as u64 * 9 }).collect(),
         "chorus-pad" => [48,55,60,64].iter().map(|&note|NoteEvent{sample:0,note,on:true,velocity:0.72,gate_frames:sr as u64*9}).collect(),
-        _ => return Err("demos: oscillator-tour, arpeggio, polyphony, graph-comparison, detuning, sub-oscillator, parameter-movement, filter-tour, cutoff-sweep, cutoff-sweep-resonant, bass-phrase, pad-progression, resonant-lead, noise-percussion, modulation-tour, delayed-vibrato, pulse-width-sweep, evolving-pad, random-steps, rhythmic-modulation, stereo-motion, parallel-effects, delay-tour, ping-pong, chorus-pad, echo-tails, modulated-delay".into()),
+        _ => return Err("demos: oscillator-tour, arpeggio, polyphony, graph-comparison, detuning, sub-oscillator, parameter-movement, filter-tour, cutoff-sweep, cutoff-sweep-resonant, bass-phrase, pad-progression, resonant-lead, noise-percussion, modulation-tour, delayed-vibrato, pulse-width-sweep, evolving-pad, random-steps, rhythmic-modulation, stereo-motion, parallel-effects, delay-tour, ping-pong, chorus-pad, echo-tails, modulated-delay, room-tour, cathedral-pad, reverb-tails, spatial-echoes, stereo-width".into()),
     };
     Ok((
         events,
@@ -733,6 +750,11 @@ fn demo(name: &str, sr: u32) -> Result<(Vec<NoteEvent>, f32), String> {
             "delay-tour" => 8.0,
             "ping-pong" => 9.0,
             "modulated-delay" => 18.0,
+            "room-tour" => 8.0,
+            "cathedral-pad" => 22.0,
+            "reverb-tails" => 30.0,
+            "spatial-echoes" => 18.0,
+            "stereo-width" => 12.0,
             "chorus-pad" => 12.0,
             "echo-tails" => 6.0,
             _ => 8.,
@@ -942,11 +964,201 @@ fn play(
     );
     Ok(())
 }
+fn integrated_decay_rt60(
+    samples: &[(f32, f32)],
+    sample_rate: f32,
+    band_hz: Option<f32>,
+) -> Option<f32> {
+    let mut energy = Vec::with_capacity(samples.len());
+    let mut low_state = (0.0_f32, 0.0_f32);
+    let pole = band_hz.map(|cutoff| (-std::f32::consts::TAU * cutoff / sample_rate).exp());
+    for &(left, right) in samples {
+        let (left, right) = if let Some(pole) = pole {
+            low_state.0 += (1.0 - pole) * (left - low_state.0);
+            low_state.1 += (1.0 - pole) * (right - low_state.1);
+            if band_hz.is_some_and(|cutoff| cutoff < 2_000.0) {
+                low_state
+            } else {
+                (left - low_state.0, right - low_state.1)
+            }
+        } else {
+            (left, right)
+        };
+        energy.push(left as f64 * left as f64 + right as f64 * right as f64);
+    }
+    let mut integrated = 0.0;
+    for value in energy.iter_mut().rev() {
+        integrated += *value;
+        *value = integrated;
+    }
+    let initial = *energy.first()?;
+    if initial <= 0.0 {
+        return None;
+    }
+    let mut count = 0.0;
+    let mut sum_t = 0.0;
+    let mut sum_db = 0.0;
+    let mut sum_t2 = 0.0;
+    let mut sum_t_db = 0.0;
+    for (frame, value) in energy.iter().enumerate() {
+        if *value <= 0.0 {
+            continue;
+        }
+        let db = 10.0 * (*value / initial).log10();
+        if (-25.0..=-5.0).contains(&db) {
+            let t = frame as f64 / sample_rate as f64;
+            count += 1.0;
+            sum_t += t;
+            sum_db += db;
+            sum_t2 += t * t;
+            sum_t_db += t * db;
+        }
+    }
+    let denominator = count * sum_t2 - sum_t * sum_t;
+    if count < 10.0 || denominator <= 0.0 {
+        return None;
+    }
+    let slope = (count * sum_t_db - sum_t * sum_db) / denominator;
+    (slope < 0.0).then_some((-60.0 / slope) as f32)
+}
+
+fn run_reverb_analysis() -> Result<(), String> {
+    use patchwork::dsp::reverb::{Reverb, ReverbConfig};
+    let sample_rate = 48_000.0;
+    println!(
+        "Reverb characterization: 48 kHz impulse, late path only, diffusion off, damping off, 4×RT60 render; T20 fit from −5 to −25 dB using backward-integrated stereo energy."
+    );
+    for requested in [0.5_f32, 2.0, 6.0, 12.0] {
+        let config = ReverbConfig {
+            room_size: 1.0,
+            rt60_seconds: requested,
+            damping_cutoff_hz: 12_000.0,
+            damping_enabled: false,
+            diffusion: 0.0,
+            predelay_ms: 0.0,
+            early_late_balance: 1.0,
+            wet: 1.0,
+        };
+        let mut reverb = Reverb::new(config, sample_rate)?;
+        let frames = (requested * 4.0 * sample_rate) as usize;
+        let start = Instant::now();
+        let mut output = Vec::with_capacity(frames);
+        for frame in 0..frames {
+            output.push(reverb.process_frame(if frame == 0 { (1.0, 0.0) } else { (0.0, 0.0) }));
+        }
+        let elapsed = start.elapsed().as_secs_f64();
+        let mut peak = 0.0_f32;
+        let (mut energy_l, mut energy_r, mut cross) = (0.0_f64, 0.0_f64, 0.0_f64);
+        for &(left, right) in &output {
+            peak = peak.max(left.abs()).max(right.abs());
+            energy_l += (left as f64).powi(2);
+            energy_r += (right as f64).powi(2);
+            cross += left as f64 * right as f64;
+        }
+        let correlation = cross / (energy_l * energy_r).sqrt().max(f64::MIN_POSITIVE);
+        let density = |window_ms: usize| {
+            let end = (sample_rate as usize * window_ms / 1000).min(output.len());
+            if end == 0 {
+                0.0
+            } else {
+                output[..end]
+                    .iter()
+                    .filter(|(left, right)| left.abs().max(right.abs()) > 1e-5)
+                    .count() as f32
+                    / end as f32
+            }
+        };
+        let broadband = integrated_decay_rt60(&output, sample_rate, None);
+        let low = integrated_decay_rt60(&output, sample_rate, Some(1_000.0));
+        let high = integrated_decay_rt60(&output, sample_rate, Some(4_000.0));
+        println!(
+            "RT60 requested={requested:.2}s measured={:.3?}s low<1k={:.3?}s high>4k={:.3?}s peak={peak:.6} integrated_energy={:.6} correlation={correlation:.4} L/R_energy={:.4} density_20/100/500ms={:.3}/{:.3}/{:.3} delay_bytes={} elapsed={elapsed:.3}s throughput={:.1}x",
+            broadband,
+            low,
+            high,
+            energy_l + energy_r,
+            energy_l / energy_r.max(f64::MIN_POSITIVE),
+            density(20),
+            density(100),
+            density(500),
+            config.delay_storage_bytes(sample_rate)?,
+            frames as f64 / sample_rate as f64 / elapsed,
+        );
+    }
+    let damping = ReverbConfig {
+        room_size: 1.0,
+        rt60_seconds: 3.0,
+        damping_cutoff_hz: 4_200.0,
+        damping_enabled: true,
+        diffusion: 0.0,
+        predelay_ms: 0.0,
+        early_late_balance: 1.0,
+        wet: 1.0,
+    };
+    let mut reverb = Reverb::new(damping, sample_rate)?;
+    let mut output = Vec::with_capacity(sample_rate as usize * 12);
+    for frame in 0..sample_rate as usize * 12 {
+        output.push(reverb.process_frame(if frame == 0 { (1.0, 0.0) } else { (0.0, 0.0) }));
+    }
+    println!(
+        "Damping characterization: RT60=3.0s cutoff=4.2kHz measured broadband={:.3?}s low<1k={:.3?}s high>4k={:.3?}s",
+        integrated_decay_rt60(&output, sample_rate, None),
+        integrated_decay_rt60(&output, sample_rate, Some(1_000.0)),
+        integrated_decay_rt60(&output, sample_rate, Some(4_000.0)),
+    );
+    println!("Reset characterization: 100000 logical history invalidations per allocation size.");
+    for (name, config) in [
+        (
+            "small",
+            ReverbConfig {
+                room_size: 0.5,
+                rt60_seconds: 0.5,
+                damping_cutoff_hz: 12_000.0,
+                damping_enabled: false,
+                diffusion: 0.0,
+                predelay_ms: 0.0,
+                early_late_balance: 1.0,
+                wet: 1.0,
+            },
+        ),
+        (
+            "maximum",
+            ReverbConfig {
+                room_size: 2.0,
+                rt60_seconds: 12.0,
+                damping_cutoff_hz: 4_200.0,
+                damping_enabled: true,
+                diffusion: 1.0,
+                predelay_ms: 150.0,
+                early_late_balance: 0.5,
+                wet: 1.0,
+            },
+        ),
+    ] {
+        let mut reverb = Reverb::new(config, sample_rate)?;
+        for frame in 0..4_800 {
+            reverb.process_frame(if frame == 0 { (1.0, 0.0) } else { (0.0, 0.0) });
+        }
+        let start = Instant::now();
+        for _ in 0..100_000 {
+            reverb.reset();
+            std::hint::black_box(&reverb);
+        }
+        let elapsed = start.elapsed().as_secs_f64();
+        println!(
+            "Reverb reset: {name} delay_bytes={} calls=100000 elapsed={elapsed:.6}s ns_per_reset={:.1}",
+            config.delay_storage_bytes(sample_rate)?,
+            elapsed * 1.0e9 / 100_000.0,
+        );
+    }
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     match Cli::parse().cmd {
         Command::Demos => {
             println!(
-                "oscillator-tour\narpeggio\npolyphony\ngraph-comparison\ndetuning\nsub-oscillator\nparameter-movement\nfilter-tour\ncutoff-sweep\ncutoff-sweep-resonant\nbass-phrase\npad-progression\nresonant-lead\nnoise-percussion\nmodulation-tour\ndelayed-vibrato\npulse-width-sweep\nevolving-pad\nrandom-steps\nrhythmic-modulation\nstereo-motion\nparallel-effects\ndelay-tour\nping-pong\nchorus-pad\necho-tails\nmodulated-delay"
+                "oscillator-tour\narpeggio\npolyphony\ngraph-comparison\ndetuning\nsub-oscillator\nparameter-movement\nfilter-tour\ncutoff-sweep\ncutoff-sweep-resonant\nbass-phrase\npad-progression\nresonant-lead\nnoise-percussion\nmodulation-tour\ndelayed-vibrato\npulse-width-sweep\nevolving-pad\nrandom-steps\nrhythmic-modulation\nstereo-motion\nparallel-effects\ndelay-tour\nping-pong\nchorus-pad\necho-tails\nmodulated-delay\nroom-tour\ncathedral-pad\nreverb-tails\nspatial-echoes\nstereo-width"
             );
             Ok(())
         }
@@ -1188,10 +1400,12 @@ fn run() -> Result<(), String> {
             );
             Ok(())
         }
+        Command::ReverbAnalysis => run_reverb_analysis(),
         Command::Bench {
             instrument,
             voices,
             populate_delay_history,
+            silent_tail_decay_seconds,
         } => {
             if voices as usize > patchwork::VOICES {
                 return Err("bench voices must be in 0..=32".into());
@@ -1200,8 +1414,22 @@ fn run() -> Result<(), String> {
                 gain: 0.16,
                 ..Preset::default()
             };
+            let isolated_effect_benchmark = matches!(
+                instrument.as_str(),
+                "bench-reverb"
+                    | "bench-width"
+                    | "bench-chorus-reverb"
+                    | "bench-delay"
+                    | "bench-delay-reverb"
+            );
             let graph = if instrument == "filter-sweep" {
                 cutoff_sweep_graph(&p, 0.8)
+            } else if isolated_effect_benchmark {
+                reference_instruments(&p)
+                    .into_iter()
+                    .find(|(name, _)| *name == "velvet-circuit")
+                    .ok_or("missing Velvet Circuit benchmark voice graph")?
+                    .1
             } else {
                 reference_instruments(&p)
                     .into_iter()
@@ -1223,9 +1451,23 @@ fn run() -> Result<(), String> {
             let effects_runtime_memory = prepared.effects_runtime_state_bytes();
             let prepare_start = Instant::now();
             let mut e = prepared.instantiate(48000., 1.0)?;
-            if populate_delay_history {
+            let history_populated = populate_delay_history || silent_tail_decay_seconds > 0;
+            if history_populated {
                 if patchwork::graph::stereo_effect_graph(&instrument).is_none() {
                     return Err("--populate-delay-history requires an effect instrument".into());
+                }
+                if silent_tail_decay_seconds > 0
+                    && !matches!(
+                        instrument.as_str(),
+                        "bench-reverb"
+                            | "velvet-circuit-chamber"
+                            | "glass-tide-cathedral"
+                            | "signal-drift-horizon"
+                    )
+                {
+                    return Err(
+                        "--silent-tail-decay-seconds requires an instrument with Reverb".into(),
+                    );
                 }
                 e.note_on(60, None)?;
                 let mut warm = vec![0.0; 512];
@@ -1234,6 +1476,9 @@ fn run() -> Result<(), String> {
                 }
                 e.note_off(60);
                 for _ in 0..(48_000 * 3 / 256) {
+                    e.render(&mut warm)?;
+                }
+                for _ in 0..(48_000 * silent_tail_decay_seconds as usize / 256) {
                     e.render(&mut warm)?;
                 }
                 if e.active_voices() != 0 {
@@ -1245,9 +1490,26 @@ fn run() -> Result<(), String> {
                 e.note_on(n, None)?
             }
             let mut b = vec![0.; 512];
+            let mut final_window_peak = 0.0_f32;
+            let mut final_window_sum_squares = 0.0_f64;
+            let mut final_window_nonfinite = 0_u64;
+            let mut final_window_clips = 0_u64;
+            let mut final_window_samples = 0_u64;
             let start = Instant::now();
             for _ in 0..(48000 * 10 / 256) {
-                e.render(&mut b)?
+                e.render(&mut b)?;
+                if silent_tail_decay_seconds > 0 {
+                    for &sample in &b {
+                        final_window_samples += 1;
+                        if sample.is_finite() {
+                            final_window_peak = final_window_peak.max(sample.abs());
+                            final_window_sum_squares += (sample as f64) * (sample as f64);
+                            final_window_clips += u64::from(sample.abs() >= 0.95);
+                        } else {
+                            final_window_nonfinite += 1;
+                        }
+                    }
+                }
             }
             let t = start.elapsed().as_secs_f64();
             let lookup_memory = e.filter_lookup_memory_bytes();
@@ -1268,8 +1530,14 @@ fn run() -> Result<(), String> {
             // RealtimeAudio uses two fixed 256-frame stack buffers during a switch.
             audition_bank_memory += 2 * 256 * 2 * std::mem::size_of::<f32>();
             print_output_statistics("Benchmark output", e.output_statistics());
+            if silent_tail_decay_seconds > 0 {
+                let rms = (final_window_sum_squares / final_window_samples.max(1) as f64).sqrt();
+                println!(
+                    "Final zero-voice window after {silent_tail_decay_seconds}s additional silence: peak={final_window_peak:.8} RMS={rms:.8} clips={final_window_clips} nonfinite={final_window_nonfinite} samples={final_window_samples}",
+                );
+            }
             println!(
-                "instrument={instrument} voices={voices} frames={frames} block_frames=256 voice_state={memory}B effects_graph={effects_graph_memory}B effects_runtime_state={effects_runtime_memory}B effects_total={effects_memory}B cutoff_lookup={lookup_memory}B prepared_state_total={}B audition_bank_runtime_dsp_and_scratch={}B delay_history_populated={populate_delay_history} compile={compile_time:.6}s prepare={prepare_time:.6}s render_10s={t:.6}s throughput={:.2}x",
+                "instrument={instrument} voices={voices} frames={frames} block_frames=256 voice_state={memory}B effects_graph={effects_graph_memory}B effects_runtime_state={effects_runtime_memory}B effects_total={effects_memory}B cutoff_lookup={lookup_memory}B prepared_state_total={}B audition_bank_runtime_dsp_and_scratch={}B effect_history_populated={history_populated} silent_tail_decay_seconds={silent_tail_decay_seconds} compile={compile_time:.6}s prepare={prepare_time:.6}s render_10s={t:.6}s throughput={:.2}x",
                 memory + effects_memory + lookup_memory,
                 audition_bank_memory,
                 10. / t
@@ -1348,7 +1616,7 @@ fn main() {
 
 #[cfg(test)]
 mod demo_tests {
-    use super::demo;
+    use super::{demo, make_engine};
 
     #[test]
     fn ping_pong_and_modulated_delay_demonstrations_have_distinct_phrasing() {
@@ -1374,5 +1642,23 @@ mod demo_tests {
         );
         assert_eq!(modulated[0].gate_frames, 120_000);
         assert_eq!(modulated_duration, 18.0);
+    }
+
+    #[test]
+    fn m28_demos_select_valid_graphs_and_have_reproducible_material() {
+        for name in [
+            "room-tour",
+            "cathedral-pad",
+            "reverb-tails",
+            "spatial-echoes",
+            "stereo-width",
+        ] {
+            let (events, seconds) = demo(name, 48_000).unwrap();
+            assert!(!events.is_empty(), "{name}");
+            assert!(seconds > 0.0, "{name}");
+            let mut engine = make_engine(48_000, Default::default(), "baseline", 1.0, Some(name))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            assert!(engine.render(&mut [0.0, 0.0]).is_ok(), "{name}");
+        }
     }
 }

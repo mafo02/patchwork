@@ -143,6 +143,28 @@ During the early prototype phase, develop directly on the local main branch.
 
 Prefer a simple workflow over procedural overhead.
 
+## Project state maintenance
+
+Maintain `docs/project-state.md` as the concise, current
+summary of Patchwork's development state.
+
+As part of completing each milestone:
+
+- Update the current milestone and implementation status.
+- Summarize newly established musical and architectural capabilities.
+- Record validation results and outstanding acceptance criteria.
+- Record known limitations and unresolved architectural decisions.
+- Identify the next planned milestone.
+- Update the snapshot date.
+
+Distinguish implemented functionality from planned functionality,
+and implementation completion from physical audio acceptance.
+
+Reference detailed specifications and engineering reports rather
+than duplicating their contents.
+
+Include the project state update in the milestone commit.
+
 ## Execution environment
 
 Use local macOS ARM64 execution for audio development and physical-device acceptance.

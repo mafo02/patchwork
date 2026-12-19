@@ -332,8 +332,16 @@ fn make_engine(
             .1
     };
     let effects_name = match demo_name {
-        Some("room-tour") => "room-tour",
-        Some("stereo-width") => "stereo-width-demo",
+        Some("room-tour") => "room-tour-small",
+        Some("stereo-width") => "stereo-width-normal",
+        Some(
+            "room-tour-small"
+            | "room-tour-medium"
+            | "room-tour-large"
+            | "stereo-width-narrow"
+            | "stereo-width-normal"
+            | "stereo-width-wide",
+        ) => demo_name.unwrap_or(instrument),
         _ => instrument,
     };
     let definition = patchwork::graph::InstrumentDefinition {
@@ -344,6 +352,24 @@ fn make_engine(
     definition
         .prepare(sr as f32)?
         .instantiate(sr as f32, volume)
+}
+
+fn comparison_effects(demo_name: Option<&str>) -> Option<(&'static [&'static str], f32)> {
+    match demo_name? {
+        "room-tour" => Some((
+            &["room-tour-small", "room-tour-medium", "room-tour-large"],
+            10.0,
+        )),
+        "stereo-width" => Some((
+            &[
+                "stereo-width-narrow",
+                "stereo-width-normal",
+                "stereo-width-wide",
+            ],
+            12.0,
+        )),
+        _ => None,
+    }
 }
 fn schedule_demo_parameters(
     engine: &mut Engine,
@@ -723,7 +749,27 @@ fn demo(name: &str, sr: u32) -> Result<(Vec<NoteEvent>, f32), String> {
         "delay-tour" => [60, 67, 64, 72, 67, 60].iter().enumerate().map(|(i,&note)|NoteEvent{sample:i as u64*sr as u64*2/3,note,on:true,velocity:0.82,gate_frames:sr as u64/3}).collect(),
         "echo-tails" => vec![NoteEvent{sample:0,note:60,on:true,velocity:0.9,gate_frames:sr as u64*4/5}],
         "room-tour" => [(0, 60), (1, 67), (2, 64), (3, 72), (4, 67), (5, 60)].iter().map(|(second, note)| NoteEvent { sample: *second as u64 * sr as u64, note: *note, on: true, velocity: 0.78, gate_frames: sr as u64 * 4 / 5 }).collect(),
-        "cathedral-pad" => [48, 55, 60, 64].iter().map(|note| NoteEvent { sample: 0, note: *note, on: true, velocity: 0.68, gate_frames: sr as u64 * 12 }).collect(),
+        "cathedral-pad" => {
+            let chord_changes: &[(u32, &[u8])] = &[
+                (0, &[48, 52, 55, 59]),
+                (4, &[53, 57, 60, 64]),
+                (8, &[45, 52, 55, 60]),
+                (12, &[43, 50, 55, 59]),
+            ];
+            let mut events = Vec::with_capacity(16);
+            for &(second, notes) in chord_changes {
+                for &note in notes {
+                    events.push(NoteEvent {
+                        sample: second as u64 * sr as u64,
+                        note,
+                        on: true,
+                        velocity: 0.68,
+                        gate_frames: sr as u64 * 4,
+                    });
+                }
+            }
+            events
+        }
         "reverb-tails" => vec![NoteEvent { sample: 0, note: 60, on: true, velocity: 0.8, gate_frames: sr as u64 * 3 / 5 }],
         "spatial-echoes" => [(0, 60), (2, 64), (4, 67), (6, 72), (8, 67), (10, 64)].iter().map(|(second, note)| NoteEvent { sample: *second as u64 * sr as u64, note: *note, on: true, velocity: 0.78, gate_frames: sr as u64 }).collect(),
         "stereo-width" => [48, 55, 60, 64].iter().map(|note| NoteEvent { sample: 0, note: *note, on: true, velocity: 0.68, gate_frames: sr as u64 * 9 }).collect(),
@@ -750,11 +796,11 @@ fn demo(name: &str, sr: u32) -> Result<(Vec<NoteEvent>, f32), String> {
             "delay-tour" => 8.0,
             "ping-pong" => 9.0,
             "modulated-delay" => 18.0,
-            "room-tour" => 8.0,
+            "room-tour" => 30.0,
             "cathedral-pad" => 22.0,
             "reverb-tails" => 30.0,
             "spatial-echoes" => 18.0,
-            "stereo-width" => 12.0,
+            "stereo-width" => 36.0,
             "chorus-pad" => 12.0,
             "echo-tails" => 6.0,
             _ => 8.,
@@ -807,6 +853,39 @@ struct RenderConfig<'a> {
     volume: f32,
     demo_name: Option<&'a str>,
 }
+
+fn combine_render_statistics(
+    audio: &[f32],
+    sections: &[patchwork::graph::OutputStatistics],
+) -> patchwork::graph::OutputStatistics {
+    let mut peak = 0.0_f32;
+    let mut sum_squares = 0.0_f64;
+    for &sample in audio {
+        if sample.is_finite() {
+            peak = peak.max(sample.abs());
+            sum_squares += (sample as f64) * (sample as f64);
+        }
+    }
+    let rms = (sum_squares / audio.len().max(1) as f64).sqrt() as f32;
+    let maximum = |value: fn(&patchwork::graph::OutputStatistics) -> f32| {
+        sections.iter().map(value).fold(0.0_f32, f32::max)
+    };
+    patchwork::graph::OutputStatistics {
+        samples: audio.len() as u64,
+        peak,
+        peak_dbfs: dbfs(peak),
+        rms,
+        rms_dbfs: dbfs(rms),
+        pre_protection_peak: maximum(|stats| stats.pre_protection_peak),
+        post_effects_peak: maximum(|stats| stats.post_effects_peak),
+        instrument_output_peak: maximum(|stats| stats.instrument_output_peak),
+        polyphonic_peak: maximum(|stats| stats.polyphonic_peak),
+        voice_graph_peak: maximum(|stats| stats.voice_graph_peak),
+        clipping_samples: sections.iter().map(|stats| stats.clipping_samples).sum(),
+        nonfinite_samples: sections.iter().map(|stats| stats.nonfinite_samples).sum(),
+    }
+}
+
 fn render(
     path: &PathBuf,
     sr: u32,
@@ -816,11 +895,35 @@ fn render(
     config: RenderConfig<'_>,
 ) -> Result<(), String> {
     p.validate()?;
-    let mut e = make_engine(sr, p, config.instrument, config.volume, config.demo_name)?;
-    schedule_demo_parameters(&mut e, config.demo_name, sr, config.instrument)?;
-    let mut data = vec![0f32; (seconds * sr as f32) as usize * 2];
-    render_events(&mut e, &mut data, events, 256)?;
-    print_output_statistics("WAV render", e.output_statistics());
+    let (data, stats) = if let Some((effects, _)) = comparison_effects(config.demo_name) {
+        let section_frames = (seconds * sr as f32 / effects.len() as f32) as usize;
+        let voice_instrument = if config.instrument == "baseline" {
+            "velvet-circuit"
+        } else {
+            config.instrument
+        };
+        let mut data = vec![0.0_f32; section_frames * effects.len() * 2];
+        let mut sections = Vec::with_capacity(effects.len());
+        for (index, effect) in effects.iter().enumerate() {
+            let mut engine =
+                make_engine(sr, p.clone(), voice_instrument, config.volume, Some(effect))?;
+            schedule_demo_parameters(&mut engine, Some(effect), sr, voice_instrument)?;
+            let begin = index * section_frames * 2;
+            let end = begin + section_frames * 2;
+            render_events(&mut engine, &mut data[begin..end], events, 256)?;
+            sections.push(engine.output_statistics());
+        }
+        let stats = combine_render_statistics(&data, &sections);
+        (data, stats)
+    } else {
+        let mut engine = make_engine(sr, p, config.instrument, config.volume, config.demo_name)?;
+        schedule_demo_parameters(&mut engine, config.demo_name, sr, config.instrument)?;
+        let mut data = vec![0f32; (seconds * sr as f32) as usize * 2];
+        render_events(&mut engine, &mut data, events, 256)?;
+        let stats = engine.output_statistics();
+        (data, stats)
+    };
+    print_output_statistics("WAV render", stats);
     let spec = hound::WavSpec {
         channels: 2,
         sample_rate: sr,
@@ -846,6 +949,31 @@ fn play(
     validate_events(&events)?;
     if !volume.is_finite() || !(0.0..=1.0).contains(&volume) {
         return Err("master volume must be finite and in 0..=1".into());
+    }
+    if let Some((effects, _)) = comparison_effects(demo_name) {
+        let section_seconds = seconds / effects.len() as f32;
+        let voice_instrument = if instrument == "baseline" {
+            "velvet-circuit"
+        } else {
+            instrument
+        };
+        for (index, effect) in effects.iter().enumerate() {
+            println!(
+                "Comparison section {}/{}: {effect}",
+                index + 1,
+                effects.len()
+            );
+            play(
+                sr,
+                events.clone(),
+                section_seconds,
+                p.clone(),
+                voice_instrument,
+                volume,
+                Some(effect),
+            )?;
+        }
+        return Ok(());
     }
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     let host = cpal::default_host();
@@ -1106,7 +1234,9 @@ fn run_reverb_analysis() -> Result<(), String> {
         integrated_decay_rt60(&output, sample_rate, Some(1_000.0)),
         integrated_decay_rt60(&output, sample_rate, Some(4_000.0)),
     );
-    println!("Reset characterization: 100000 logical history invalidations per allocation size.");
+    println!(
+        "Reset characterization: 960 timed resets per size; all delay histories are re-populated to the maximum line length before each reset batch."
+    );
     for (name, config) in [
         (
             "small",
@@ -1135,20 +1265,33 @@ fn run_reverb_analysis() -> Result<(), String> {
             },
         ),
     ] {
-        let mut reverb = Reverb::new(config, sample_rate)?;
-        for frame in 0..4_800 {
-            reverb.process_frame(if frame == 0 { (1.0, 0.0) } else { (0.0, 0.0) });
+        const INSTANCES: usize = 32;
+        const BATCHES: usize = 30;
+        const HISTORY_FRAMES: usize = 12_000;
+        let mut reverbs = (0..INSTANCES)
+            .map(|_| Reverb::new(config, sample_rate))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut measured_reset_time = Duration::ZERO;
+        for _ in 0..BATCHES {
+            for frame in 0..HISTORY_FRAMES {
+                let sample = if frame % 2 == 0 { 0.25 } else { -0.25 };
+                for reverb in &mut reverbs {
+                    reverb.process_frame((sample, -sample * 0.71));
+                }
+            }
+            let start = Instant::now();
+            for reverb in &mut reverbs {
+                reverb.reset();
+                std::hint::black_box(&*reverb);
+            }
+            measured_reset_time += start.elapsed();
         }
-        let start = Instant::now();
-        for _ in 0..100_000 {
-            reverb.reset();
-            std::hint::black_box(&reverb);
-        }
-        let elapsed = start.elapsed().as_secs_f64();
+        let reset_calls = INSTANCES * BATCHES;
+        let elapsed = measured_reset_time.as_secs_f64();
         println!(
-            "Reverb reset: {name} delay_bytes={} calls=100000 elapsed={elapsed:.6}s ns_per_reset={:.1}",
+            "Reverb reset: {name} delay_bytes={} calls={reset_calls} history_frames_per_batch={HISTORY_FRAMES} elapsed={elapsed:.6}s ns_per_reset={:.1}",
             config.delay_storage_bytes(sample_rate)?,
-            elapsed * 1.0e9 / 100_000.0,
+            elapsed * 1.0e9 / reset_calls as f64,
         );
     }
     Ok(())
@@ -1616,7 +1759,7 @@ fn main() {
 
 #[cfg(test)]
 mod demo_tests {
-    use super::{demo, make_engine};
+    use super::{comparison_effects, demo, make_engine};
 
     #[test]
     fn ping_pong_and_modulated_delay_demonstrations_have_distinct_phrasing() {
@@ -1660,5 +1803,79 @@ mod demo_tests {
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             assert!(engine.render(&mut [0.0, 0.0]).is_ok(), "{name}");
         }
+    }
+
+    #[test]
+    fn room_and_width_demos_use_sequential_single_setting_graphs() {
+        let (room_graphs, room_seconds) = comparison_effects(Some("room-tour")).unwrap();
+        assert_eq!(room_seconds, 10.0);
+        assert_eq!(room_graphs.len(), 3);
+        for name in room_graphs {
+            let graph = patchwork::graph::stereo_effect_graph(name)
+                .unwrap()
+                .compile(48_000.0)
+                .unwrap();
+            assert_eq!(
+                graph
+                    .modules()
+                    .iter()
+                    .filter(|module| matches!(
+                        module.kind,
+                        patchwork::graph::stereo::StereoModuleKind::Reverb { .. }
+                    ))
+                    .count(),
+                1,
+                "{name} contains only the room under comparison"
+            );
+        }
+
+        let (width_graphs, width_seconds) = comparison_effects(Some("stereo-width")).unwrap();
+        assert_eq!(width_seconds, 12.0);
+        assert_eq!(width_graphs.len(), 3);
+        let widths: Vec<_> = width_graphs
+            .iter()
+            .map(|name| {
+                let graph = patchwork::graph::stereo_effect_graph(name).unwrap();
+                graph
+                    .modules
+                    .iter()
+                    .find_map(|module| match module.kind {
+                        patchwork::graph::stereo::StereoModuleKind::StereoWidth { width } => {
+                            Some(width)
+                        }
+                        _ => None,
+                    })
+                    .unwrap()
+            })
+            .collect();
+        assert_eq!(widths, [0.0, 1.0, 1.75]);
+    }
+
+    #[test]
+    fn cathedral_pad_changes_four_chords_over_the_same_sustained_phrase() {
+        let (events, seconds) = demo("cathedral-pad", 48_000).unwrap();
+        assert_eq!(seconds, 22.0);
+        assert_eq!(events.len(), 16);
+        let changes: Vec<_> = events
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chord| {
+                (
+                    chord[0].sample,
+                    chord.iter().map(|event| event.note).collect::<Vec<_>>(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            changes,
+            [
+                (0, vec![48, 52, 55, 59]),
+                (192_000, vec![53, 57, 60, 64]),
+                (384_000, vec![45, 52, 55, 60]),
+                (576_000, vec![43, 50, 55, 59]),
+            ]
+        );
+        assert!(events.iter().all(|event| event.gate_frames == 192_000));
     }
 }

@@ -738,7 +738,10 @@ impl AuditionState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Preset, graph::reference_instruments};
+    use crate::{
+        Preset,
+        graph::{InstrumentDefinition, baseline_graph, reference_instruments, stereo_effect_graph},
+    };
 
     fn test_channel(capacity: usize) -> (AuditionClient, RealtimeAudio) {
         let preset = Preset::default();
@@ -799,6 +802,52 @@ mod tests {
         }
     }
 
+    fn reverb_lifecycle_channel() -> (AuditionClient, RealtimeAudio) {
+        let preset = Preset::default();
+        let voice = baseline_graph(&preset);
+        let chamber = InstrumentDefinition {
+            id: "lifecycle-chamber".into(),
+            voice_graph: voice.clone(),
+            effects_graph: stereo_effect_graph("glass-tide-cathedral"),
+        }
+        .prepare(48_000.0)
+        .unwrap()
+        .instantiate(48_000.0, 0.7)
+        .unwrap();
+        let dry = InstrumentDefinition {
+            id: "lifecycle-dry".into(),
+            voice_graph: voice,
+            effects_graph: None,
+        }
+        .prepare(48_000.0)
+        .unwrap()
+        .instantiate(48_000.0, 0.7)
+        .unwrap();
+        realtime_channel(vec![chamber, dry], 0, 0.7).unwrap()
+    }
+
+    fn render_until_chamber_tail(client: &mut AuditionClient, audio: &mut RealtimeAudio) {
+        assert!(client.publish(RealtimeCommandKind::TriggerNote {
+            note: 60,
+            velocity: 0.9,
+            gate_frames: 4_800,
+        }));
+        let mut block = [0.0_f32; 256];
+        for _ in 0..300 {
+            audio.process(&mut block);
+        }
+        assert_eq!(audio.active_voices(), 0, "voice release must finish first");
+        let mut audible_tail = false;
+        for _ in 0..16 {
+            audio.process(&mut block);
+            audible_tail |= block.iter().any(|sample| sample.abs() > 1e-6);
+        }
+        assert!(
+            audible_tail,
+            "instrument-level reverb must outlive its voices"
+        );
+    }
+
     #[test]
     fn commands_trigger_gates_volume_and_instrument_activation() {
         let (mut client, mut audio) = test_channel(COMMAND_CAPACITY);
@@ -816,6 +865,37 @@ mod tests {
         audio.process(&mut output);
         assert_eq!(audio.active_instrument(), 1);
         assert_eq!(audio.master_gain, 0.4);
+    }
+
+    #[test]
+    fn engine_level_reverb_tail_survives_idle_then_panic_and_switch_clear_it() {
+        let (mut client, mut audio) = reverb_lifecycle_channel();
+        let mut block = [0.0_f32; 256];
+
+        render_until_chamber_tail(&mut client, &mut audio);
+        client.panic();
+        audio.process(&mut block);
+        block.fill(1.0);
+        audio.process(&mut block);
+        assert!(
+            block.iter().all(|sample| *sample == 0.0),
+            "panic must clear reverb history after its bounded fade"
+        );
+
+        render_until_chamber_tail(&mut client, &mut audio);
+        assert!(client.publish(RealtimeCommandKind::ActivateInstrument { index: 1 }));
+        audio.process(&mut block);
+        assert_eq!(audio.active_instrument(), 1);
+        assert!(client.publish(RealtimeCommandKind::ActivateInstrument { index: 0 }));
+        audio.process(&mut block);
+        assert_eq!(audio.active_instrument(), 0);
+        for _ in 0..4 {
+            audio.process(&mut block);
+            assert!(
+                block.iter().all(|sample| *sample == 0.0),
+                "switching away and back must not resurrect the old reverb tail"
+            );
+        }
     }
 
     #[test]

@@ -66,7 +66,7 @@ The initial paired Delay + Reverb captures used a different benchmark comparison
 
 For `bench-reverb` at 48 kHz, the same ten-second/256-frame benchmark was measured three times with zero active voices. The empty case starts with cleared histories. The populated case renders a two-second note and three seconds after note-off before measurement. The fully decayed case then processes 20 more seconds of silence. Median render times were 68.701 ms (empty), 68.757 ms (populated), and 68.803 ms (fully decayed). The final ten-second zero-voice output window after the 20-second decay was exactly silent (peak and RMS 0, no clips or nonfinites). A separate measurement pass that explicitly scanned each output sample to characterize that window reported 70.341 ms median; the scan adds work, so it is not compared directly with the unscanned throughput cells. No slowdown appeared after the tail decayed.
 
-Reset was also timed after rendering an impulse through a small and maximum prepared configuration. Over 100,000 logical invalidations, the 47,148-byte configuration measured 4.5 ns/reset and the 257,736-byte maximum configuration measured 6.5 ns/reset. Both reset paths invalidate the same fixed set of cursors and filter states; the delay buffers are not cleared. These microbench figures are timer-resolution-sensitive, but show no work proportional to stored sample count. Maximum-capacity panic and recovery in `bench-response` remained below 88 μs maximum callback execution in the paced workload at both buffer sizes.
+The earlier reset figure was invalid: it populated one instance once, then timed 100,000 resets while all but the first had empty histories. It is superseded by this repeatable full-history procedure. For each size, 32 Reverb instances were created. Before each of 30 timed batches, all instances processed 12,000 alternating stereo input frames, filling every delay line, including the 150 ms pre-delay at maximum settings. Each batch then reset all 32 instances. Across 960 resets, the 47,148-byte small configuration took 5 μs total (5.5 ns/reset as a batch average); the 257,736-byte maximum configuration took 7 μs total (7.6 ns/reset). The timer granularity makes the per-reset digits approximate. Reset work remains independent of delay history length: the method invalidates fixed cursors and filter state without clearing buffers. Maximum-capacity panic and recovery in `bench-response` remained below 88 μs maximum callback execution in the paced workload at both buffer sizes.
 
 ## Reverb characterization
 
@@ -83,17 +83,29 @@ The small T20 excess at 0.5 seconds is consistent with the short fit window and 
 
 ## Demonstrations
 
-Five offline renders completed with zero clipped and nonfinite samples:
+Five offline renders completed with zero clipped and nonfinite samples. `room-tour` and `stereo-width` now render consecutive sections from separate, single-setting graphs rather than parallel branches. Every section repeats the same musical events, preset and voice graph; only the selected prepared effect graph differs. Each effects graph starts from its own fresh state.
 
 | Demo | Duration | Peak | RMS |
 |---|---:|---:|---:|
-| `room-tour` | 8 s | 0.08762 (-21.15 dBFS) | 0.01891 (-34.47 dBFS) |
-| `cathedral-pad` | 22 s | 0.49669 (-6.08 dBFS) | 0.08321 (-21.60 dBFS) |
+| `room-tour` | 30 s (3 × 10 s) | 0.16831 (-15.48 dBFS) | 0.02770 (-31.15 dBFS) |
+| `cathedral-pad` | 22 s | 0.60433 (-4.37 dBFS) | 0.12774 (-17.87 dBFS) |
 | `reverb-tails` | 30 s | 0.03261 (-29.73 dBFS) | 0.00388 (-48.22 dBFS) |
 | `spatial-echoes` | 18 s | 0.27845 (-11.11 dBFS) | 0.04508 (-26.92 dBFS) |
-| `stereo-width` | 12 s | 0.31099 (-10.15 dBFS) | 0.06239 (-24.10 dBFS) |
+| `stereo-width` | 36 s (3 × 12 s) | 0.50902 (-5.87 dBFS) | 0.08709 (-21.20 dBFS) |
 
-The deterministic demo test checks graph selection and repeatable material; `make test` also renders `room-tour` twice and compares the WAV outputs byte-for-byte.
+The room tour repeats the same six-note phrase for each space. Width comparison repeats the same sustained chord through widths 0, 1 and 1.75, with identical chorus parameters. Cathedral Pad now uses four distinct four-note chords at 0, 4, 8 and 12 seconds, each gated for four seconds. The deterministic demo test verifies section graph settings and chord changes; `make test` renders both sequential comparisons twice and compares their WAV outputs byte-for-byte.
+
+## M2.7 render compatibility
+
+Five representative WAV files rendered with the optimized M2.7 binary built from commit `a0e8dc7` were byte-identical to M2.8 renders using the same sample rate and defaults. Lengths and SHA-256 digests match:
+
+| M2.7 demonstration | WAV bytes | SHA-256 |
+|---|---:|---|
+| `arpeggio` | 960,044 | `9ae63c9fd4e1a5a522a565a0b690f7c2bf8d3b27075e3b43ddeec5e4d0b65ef1` |
+| `delay-tour` | 1,536,044 | `6c73925be7748988cdc11aa178d9f9f2b37542433c5ff57bbd922938d10f9b25` |
+| `chorus-pad` | 2,304,044 | `978503e7e23346050abc9ba904efec1bf859870c33b75448a559995d380d6990` |
+| `ping-pong` | 1,728,044 | `ea9a50a0348b2d1be6ed8b10cf86031cd130e3f3e03b0bc44c6bc8c5e03e19d7` |
+| `modulated-delay` | 3,456,044 | `88ba94fd8e3173a0bb66bf8354ff4bc9245f6ea42a02aa87433628f267244cb6` |
 
 ## Callback responsiveness simulations
 
@@ -127,9 +139,9 @@ One command publication failure is expected in the queue-saturation stimulus; th
 
 ## Validation and acceptance
 
-`cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (80 library and 13 binary tests), `cargo build --release`, `make test`, and `git diff --check` are the required validation set. The implementation adds tests for the normalized orthogonal feedback transform, RT60 line coefficients, deterministic decaying and independent tails, damping, predelay, reset after maximum allocation, stereo decorrelation, width behavior, graph storage bounds and frame-partition determinism at supported sample rates.
+`cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (81 library and 15 binary tests), `cargo build --release`, `make test`, and `git diff --check` are the required validation set. The implementation adds tests for the normalized orthogonal feedback transform, RT60 line coefficients, deterministic decaying and independent tails, damping, predelay, reset after maximum allocation, stereo decorrelation, width behavior, graph storage bounds, frame-partition determinism at supported sample rates, sequential comparison graphs and engine-level reverb lifecycle through voice idle, panic and instrument switching.
 
-Physical CoreAudio acceptance is outstanding. `system_profiler SPAudioDataType` reports an empty Devices list on this host. Therefore no negotiated audio configuration, live reverberation audition, instrument-switch listening or hardware stress result is claimed. Offline throughput and paced `bench-response` callback simulations are not a physical real-time guarantee. Simulated rapid-run, repeated-note, polyphonic, switching and populated-reverb panic/recovery values are listed above; the maintainer's subjective acceptance of the three acoustic environments and ten-minute hardware stress remain pending.
+Maintainer subjective musical acceptance of the M2.8 instruments and demonstrations is complete. Formal CoreAudio acceptance remains outstanding: `system_profiler SPAudioDataType` reports an empty Devices list on this host. Therefore no negotiated audio configuration, live reverberation audition, instrument-switch listening or hardware stress result is claimed. Offline throughput and paced `bench-response` callback simulations are not a physical real-time guarantee. Simulated rapid-run, repeated-note, polyphonic, switching and populated-reverb panic/recovery values are listed above; the ten-minute hardware stress remains pending.
 
 ## Deviations and follow-up
 

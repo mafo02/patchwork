@@ -8,7 +8,7 @@ This document is a lightweight coordination snapshot, not an implementation spec
 
 - Repository: [mafo02/patchwork](https://github.com/mafo02/patchwork).
 - M2.8: implementation complete; validation and measurements are recorded in [M2.8 engineering results](dsp/rust-m2.8.md). Changes are committed locally on `main`; the remote is unchanged.
-- Acceptance: automated and offline validation is complete. Maintainer subjective acceptance of the new reverb/spatial sounds and formal CoreAudio hardware stress validation remain pending.
+- Acceptance: automated/offline validation and maintainer subjective musical acceptance are complete. Formal CoreAudio hardware stress validation remains pending.
 - Next planned milestone: M2.9 — dynamics and tonal processing.
 - Primary development and listening platform: macOS ARM64, Apple M1.
 - Technology: native Rust, Cargo, CPAL, Clap; Ratatui/Crossterm only for limited audition until M4. Consult the current pinned toolchain in the repository.
@@ -57,8 +57,11 @@ The maintainer has completed subjective musical acceptance. `system_profiler SPA
 - `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`, `cargo build --release`, `make test` and `git diff --check` were run for M2.8; detailed counts and characterization are in [M2.8 engineering results](dsp/rust-m2.8.md).
 - The corrected M2.7 48 kHz/256-frame release baseline was measured before implementation. The post-implementation three-run matrix includes 0/1/4/16/32 voices, memory, output levels, clipping and nonfinite counts. Existing effects paths remained within the 10% investigation threshold; reverb and width costs are measured separately.
 - Five new demonstrations rendered deterministically with no clipped or nonfinite samples. `reverb-analysis` characterized nominal RT60 from 0.5–12 seconds and frequency-dependent damping.
+- Review follow-up changed `room-tour` and `stereo-width` to consecutive single-setting sections that reuse identical event material, added four chord changes to `cathedral-pad`, and corrected the populated-history reset measurement. Engine-level tests now verify audible idle tails and clearing through panic and instrument switching.
+- Five representative M2.7 demonstrations (`arpeggio`, `delay-tour`, `chorus-pad`, `ping-pong`, `modulated-delay`) rendered byte-for-byte identically using M2.8.
+- Maintainer subjective musical acceptance of M2.8 is complete. Formal hardware stress acceptance is still pending because `system_profiler SPAudioDataType` reports no audio devices on this host.
 - Paced response simulations cover 128- and 256-frame workloads. They establish callback timing and recovery behavior only; they do not prove physical callback deadlines or hardware underrun behavior.
-- Physical output acceptance is unavailable on this host: `system_profiler SPAudioDataType` reports an empty Devices list. Live audition, the ten-minute CoreAudio stress run and maintainer subjective acceptance of M2.8 remain outstanding.
+- Physical output acceptance is unavailable on this host. Live CoreAudio audition and the ten-minute stress run remain outstanding.
 
 Suggested starting commands on the maintainer's Mac:
 

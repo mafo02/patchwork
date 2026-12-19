@@ -2116,54 +2116,38 @@ pub fn stereo_effect_graph(name: &str) -> Option<stereo::StereoGraphDef> {
                 kind: K::Output,
             },
         ]
-    } else if name == "room-tour" {
+    } else if matches!(
+        name,
+        "room-tour" | "room-tour-small" | "room-tour-medium" | "room-tour-large"
+    ) {
+        let config = match name {
+            "room-tour-medium" => room(1.0, 2.2, 6_500.0, 0.75, 18.0, 0.7, 0.7),
+            "room-tour-large" => room(1.65, 5.0, 4_800.0, 0.9, 35.0, 0.82, 0.7),
+            _ => room(0.65, 0.8, 8_000.0, 0.55, 5.0, 0.55, 0.7),
+        };
         vec![
             M {
                 id: "input".into(),
                 kind: K::Input,
             },
             M {
-                id: "small-reverb".into(),
-                kind: K::Reverb {
-                    config: room(0.65, 0.8, 8_000.0, 0.55, 5.0, 0.55, 0.7),
-                },
-            },
-            M {
-                id: "small-pan".into(),
-                kind: K::Balance { position: -0.72 },
-            },
-            M {
-                id: "medium-reverb".into(),
-                kind: K::Reverb {
-                    config: room(1.0, 2.2, 6_500.0, 0.75, 18.0, 0.7, 0.7),
-                },
-            },
-            M {
-                id: "medium-pan".into(),
-                kind: K::Balance { position: 0.0 },
-            },
-            M {
-                id: "large-reverb".into(),
-                kind: K::Reverb {
-                    config: room(1.65, 5.0, 4_800.0, 0.9, 35.0, 0.82, 0.7),
-                },
-            },
-            M {
-                id: "large-pan".into(),
-                kind: K::Balance { position: 0.72 },
-            },
-            M {
-                id: "mix".into(),
-                kind: K::Mixer {
-                    gains: vec![0.34, 0.34, 0.34],
-                },
+                id: "reverb".into(),
+                kind: K::Reverb { config },
             },
             M {
                 id: "output".into(),
                 kind: K::Output,
             },
         ]
-    } else if name == "stereo-width-demo" {
+    } else if matches!(
+        name,
+        "stereo-width-demo" | "stereo-width-narrow" | "stereo-width-normal" | "stereo-width-wide"
+    ) {
+        let width = match name {
+            "stereo-width-narrow" => 0.0,
+            "stereo-width-wide" => 1.75,
+            _ => 1.0,
+        };
         vec![
             M {
                 id: "input".into(),
@@ -2180,34 +2164,8 @@ pub fn stereo_effect_graph(name: &str) -> Option<stereo::StereoGraphDef> {
                 },
             },
             M {
-                id: "narrow".into(),
-                kind: K::StereoWidth { width: 0.0 },
-            },
-            M {
-                id: "narrow-pan".into(),
-                kind: K::Balance { position: -0.72 },
-            },
-            M {
-                id: "normal".into(),
-                kind: K::StereoWidth { width: 1.0 },
-            },
-            M {
-                id: "normal-pan".into(),
-                kind: K::Balance { position: 0.0 },
-            },
-            M {
-                id: "wide".into(),
-                kind: K::StereoWidth { width: 1.75 },
-            },
-            M {
-                id: "wide-pan".into(),
-                kind: K::Balance { position: 0.72 },
-            },
-            M {
-                id: "mix".into(),
-                kind: K::Mixer {
-                    gains: vec![0.34, 0.34, 0.34],
-                },
+                id: "width".into(),
+                kind: K::StereoWidth { width },
             },
             M {
                 id: "output".into(),
@@ -2445,32 +2403,19 @@ pub fn stereo_effect_graph(name: &str) -> Option<stereo::StereoGraphDef> {
             c("reverb", "width", 0),
             c("width", "output", 0),
         ]
-    } else if name == "room-tour" {
-        vec![
-            c("input", "small-reverb", 0),
-            c("small-reverb", "small-pan", 0),
-            c("input", "medium-reverb", 0),
-            c("medium-reverb", "medium-pan", 0),
-            c("input", "large-reverb", 0),
-            c("large-reverb", "large-pan", 0),
-            c("small-pan", "mix", 0),
-            c("medium-pan", "mix", 1),
-            c("large-pan", "mix", 2),
-            c("mix", "output", 0),
-        ]
-    } else if name == "stereo-width-demo" {
+    } else if matches!(
+        name,
+        "room-tour" | "room-tour-small" | "room-tour-medium" | "room-tour-large"
+    ) {
+        vec![c("input", "reverb", 0), c("reverb", "output", 0)]
+    } else if matches!(
+        name,
+        "stereo-width-demo" | "stereo-width-narrow" | "stereo-width-normal" | "stereo-width-wide"
+    ) {
         vec![
             c("input", "chorus", 0),
-            c("chorus", "narrow", 0),
-            c("chorus", "normal", 0),
-            c("chorus", "wide", 0),
-            c("narrow", "narrow-pan", 0),
-            c("normal", "normal-pan", 0),
-            c("wide", "wide-pan", 0),
-            c("narrow-pan", "mix", 0),
-            c("normal-pan", "mix", 1),
-            c("wide-pan", "mix", 2),
-            c("mix", "output", 0),
+            c("chorus", "width", 0),
+            c("width", "output", 0),
         ]
     } else if matches!(name, "bench-reverb" | "bench-width") {
         vec![

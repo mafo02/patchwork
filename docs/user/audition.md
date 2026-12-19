@@ -74,7 +74,7 @@ cargo run --release -- play --demo stereo-width
 cargo run --release -- reverb-analysis
 ```
 
-The room tour runs the same phrase through three simultaneously prepared spaces, panned left, center and right. `stereo-width` feeds one chorus signal to width 0, 1 and 1.75 branches so narrowing and widening use identical source material. `reverb-tails` gates a note briefly and then renders silence so the graph's independent tail lifecycle is audible. Reverb parameters are prepared statically; audition does not expose effect editing.
+`room-tour` replays the same short phrase in three consecutive sections, each with a separately prepared small, medium or large reverb graph. `stereo-width` replays the same sustained chord through width 0, 1 and 1.75 in consecutive sections with identical chorus settings. `cathedral-pad` changes chords every four seconds under the long room decay. `reverb-tails` gates a note briefly and then renders silence so the graph's independent tail lifecycle is audible. Reverb parameters are prepared statically; audition does not expose effect editing.
 
 ## Stereo examples
 

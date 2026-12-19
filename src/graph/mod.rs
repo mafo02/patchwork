@@ -1946,7 +1946,9 @@ pub fn stereo_effect_graph(name: &str) -> Option<stereo::StereoGraphDef> {
             M {
                 id: "depth".into(),
                 kind: K::ControlScale {
-                    scale: 0.008,
+                    // The Delay node applies its own depth in seconds. Keep
+                    // this control unit-bipolar so the ±8 ms depth is applied once.
+                    scale: 1.0,
                     offset: 0.0,
                     unit: U::Bipolar,
                 },

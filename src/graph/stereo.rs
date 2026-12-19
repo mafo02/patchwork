@@ -553,12 +553,14 @@ impl StereoGraphInstance {
                         0.0
                     };
                     let min = 1.0 / self.graph.sample_rate;
-                    let dl = (left_seconds + modulation_depth_seconds * control)
+                    let dl = ((left_seconds + modulation_depth_seconds * control)
                         .clamp(min, *max_seconds)
-                        * self.graph.sample_rate;
-                    let dr = (right_seconds + modulation_depth_seconds * control)
+                        * self.graph.sample_rate)
+                        .max(1.0);
+                    let dr = ((right_seconds + modulation_depth_seconds * control)
                         .clamp(min, *max_seconds)
-                        * self.graph.sample_rate;
+                        * self.graph.sample_rate)
+                        .max(1.0);
                     let (el, er) = match &mut self.states[i] {
                         State::Delay { left, right } => {
                             let el = left.read(dl);
@@ -986,6 +988,70 @@ mod tests {
         }
         assert_eq!(output[480], (1.0, 0.0));
         assert_eq!(output[960], (0.0, 0.55));
+    }
+
+    #[test]
+    fn minimum_delay_is_exactly_one_sample_across_supported_rates() {
+        for sample_rate in [8_000.0, 44_100.0, 48_000.0, 96_000.0, 192_000.0, 384_000.0] {
+            let one_sample_seconds = 1.0 / sample_rate;
+            let definition = graph(
+                vec![
+                    node("in", StereoModuleKind::Input),
+                    node(
+                        "delay",
+                        StereoModuleKind::Delay {
+                            left_seconds: one_sample_seconds,
+                            right_seconds: one_sample_seconds,
+                            max_seconds: 0.01,
+                            feedback: 0.0,
+                            wet: 1.0,
+                            cross_channel: false,
+                            modulation_depth_seconds: 0.0,
+                        },
+                    ),
+                    node("out", StereoModuleKind::Output),
+                ],
+                vec![route("in", "delay", 0), route("delay", "out", 0)],
+                "out",
+            );
+            let mut effect = definition.compile(sample_rate).unwrap().instantiate();
+            assert_eq!(
+                effect.process_frame((1.0, -0.5)),
+                (0.0, 0.0),
+                "rate={sample_rate}"
+            );
+            assert_eq!(
+                effect.process_frame((0.0, 0.0)),
+                (1.0, -0.5),
+                "rate={sample_rate}"
+            );
+        }
+    }
+
+    #[test]
+    fn signal_drift_applies_its_eight_millisecond_depth_once() {
+        let definition = super::super::stereo_effect_graph("signal-drift-echo").unwrap();
+        let scale = definition
+            .modules
+            .iter()
+            .find(|module| module.id == "depth")
+            .unwrap();
+        assert!(matches!(
+            scale.kind,
+            StereoModuleKind::ControlScale { scale: 1.0, .. }
+        ));
+        let delay = definition
+            .modules
+            .iter()
+            .find(|module| module.id == "delay")
+            .unwrap();
+        assert!(matches!(
+            delay.kind,
+            StereoModuleKind::Delay {
+                modulation_depth_seconds: 0.008,
+                ..
+            }
+        ));
     }
 
     #[test]

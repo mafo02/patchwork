@@ -19,10 +19,12 @@ The test suite covers integer and fractional samples, wrap, bounds, invalidation
 | Demonstration | Peak | RMS | Clipped | Nonfinite |
 |---|---:|---:|---:|---:|
 | delay-tour | 0.03423 (−29.31 dBFS) | 0.00777 (−42.19 dBFS) | 0 | 0 |
-| ping-pong | 0.29334 (−10.65 dBFS) | 0.04812 (−26.35 dBFS) | 0 | 0 |
+| ping-pong | 0.23498 (−12.58 dBFS) | 0.03837 (−28.32 dBFS) | 0 | 0 |
 | chorus-pad | 0.40726 (−7.80 dBFS) | 0.08145 (−21.78 dBFS) | 0 | 0 |
 | echo-tails (6 s) | 0.05090 (−25.87 dBFS) | 0.01306 (−37.68 dBFS) | 0 | 0 |
-| modulated-delay | 0.29334 (−10.65 dBFS) | 0.04812 (−26.35 dBFS) | 0 | 0 |
+| modulated-delay | 0.29042 (−10.74 dBFS) | 0.07605 (−22.38 dBFS) | 0 | 0 |
+
+`ping-pong` now uses four short notes, spaced two seconds apart, to make the cross-channel repeats distinct. `modulated-delay` uses six longer held notes, three seconds apart, to expose the 0.19 Hz delay drift. Their schedules, durations and rendered level statistics are regression-checked below.
 
 For compatibility, the pre-change `HEAD` (`67c919d`, M2.6) was archived and built as a separate Release binary. Four representative WAVs (`arpeggio`, `modulation-tour`, `stereo-motion` and `parallel-effects`) matched the post-change M2.7 renders byte-for-byte with `cmp`.
 
@@ -97,6 +99,23 @@ Prepared effect memory (compiled topology / mutable runtime state / combined) is
 
 32-voice unity-volume stress benchmarks clip by design: Baseline 13,812 channel samples; Velvet Circuit 19,476; Velvet Circuit II 315,252; Velvet Circuit Stereo 11,886; Velvet Circuit Chorus 1,444; Glass Tide Echo 13,969; Signal Drift Echo 36,412. All seven had zero nonfinite replacements. New musical demos above had no clips at default volume.
 
+## Review follow-up: modulation depth, minimum delay and rapid-run comparison
+
+Review found that Signal Drift Echo applied its bipolar LFO depth twice: once in `ControlScale` and again in the Delay node. The control scaling is now unity; the Delay node alone maps the bipolar control to ±8 ms. A regression checks both graph parameters. The Delay path also clamps its frame count to at least 1.0 after converting seconds to frames, preventing float rounding from turning a configured one-sample delay into silence. An impulse regression verifies the exact one-frame output at 8, 44.1, 48, 96, 192 and 384 kHz.
+
+Release-mode `rapid-run` response comparisons were repeated for 60 seconds per cell after these fixes, at 48 kHz, with no delay-history prepopulation. The run lasted about 62.5 s including setup and drain. Same macOS ARM64 host, Rust 1.100.1, `--workload rapid-run --seconds 60`; values are callback execution and simulated input-to-callback latency in microseconds.
+
+| Instrument | Frames | Callbacks | Deadline exceedances | Callback p50 / p95 / p99 / max | Input-to-apply p50 / p95 / p99 / max | Commands published/applied | Output clips / nonfinite |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Glass Tide | 128 | 23,437 | 186 | 1,973 / 2,501 / 2,622 / 42,046 | 595 / 991 / 1,557 / 3,343 | 877 / 877 | 0 / 0 |
+| Glass Tide Echo | 128 | 23,437 | 162 | 2,047 / 2,490 / 2,647 / 22,676 | 572 / 939 / 1,433 / 4,883 | 877 / 877 | 0 / 0 |
+| Glass Tide | 256 | 11,718 | 36 | 3,921 / 4,876 / 5,043 / 6,585 | 1,173 / 2,066 / 2,834 / 8,020 | 877 / 877 | 0 / 0 |
+| Glass Tide Echo | 256 | 11,718 | 27 | 4,035 / 4,868 / 5,047 / 12,406 | 1,217 / 2,071 / 2,700 / 6,686 | 877 / 877 | 0 / 0 |
+
+Median callback cost for Glass Tide Echo was about 74 μs (3.8%) higher at 128 frames and 114 μs (2.9%) higher at 256 frames. The p99 difference was 26 μs at 128 and 4 μs at 256. The lower echo deadline-exceedance counts are not interpreted as an improvement; host scheduling noise is visible in the maxima. All 877 commands were applied without queue or timing drops. These are paced simulation results, not physical input, audio-device or underrun measurements.
+
+The two revised demos rendered successfully in Release: ping-pong (9 s) peak/RMS 0.23498/0.03837; modulated-delay (18 s) 0.29042/0.07605. Both had zero clipped and nonfinite samples.
+
 ## Callback responsiveness and limitations
 
 The response harness is a paced simulation on the same host, not CoreAudio. For the saturation/panic reset measurements, `--populate-delay-history` compiles the selected delay instrument with the full supported 2.0-second capacity (768,016 bytes of stereo samples), leaves its audible delay times unchanged, fills the history, releases the voice and then measures panic reset in the callback. At 128/256 frames, the immediate saturation/panic workload reported zero deadline exceedances and maximum callbacks of 74.42/59.04 μs. Panic recovered with zero active/held voices; command/timing/observation drops were 1/0/0 (one expected queue publication failure, 256 queued commands invalidated by panic). The JSON report records `delay_history_prepopulated=true` and `maximum_delay_capacity_seconds=2.0`.
@@ -105,10 +124,10 @@ Earlier in the implementation run, `rapid-run` at 128 frames with the configured
 
 With populated 0.5-second history, `instrument-switch` at 128 frames produced 23,437 callbacks, 4 deadline exceedances, p50/p95/p99/max 37.08/154.58/222.67/9,504 μs, 1,292/1,292 commands applied and zero command/timing/observation drops. At 256 frames it produced 11,718 callbacks, zero deadline exceedances and p50/p95/p99/max 84.46/297.25/387.25/3,356 μs, again applying all 1,292 commands without drops. Output peak/RMS were 0.4492/0.0403 and 0.4492/0.0404, both with zero clips/nonfinites. These workloads use the corrected per-instrument response bank; historical M2.6 instrument-switch results attached Tremor Stereo effects to every engine and are not directly comparable.
 
-`system_profiler SPAudioDataType` returned an empty Devices list. The attempted live audition command:
+Maintainer subjective musical acceptance of the effects and demonstrations is complete. `system_profiler SPAudioDataType` returned an empty Devices list. The attempted live audition command:
 
 ```sh
 cargo run --release --quiet -- audition --instrument glass-tide-echo --buffer-frames 128 --diagnostics
 ```
 
-failed before stream startup with `A backend-specific error has occurred: An unknown error unknown to the coreaudio-rs API occurred`. No physical listening, hardware buffer negotiation, CoreAudio underrun count or ten-minute hardware stress is claimed. On a device host, audition all three effects at 64/128/256 frames, play notes through release, test instrument switch and panic with active echoes, and run `cargo run --release -- stress --instrument glass-tide-echo --seconds 600`. Record device negotiation, callback timing, audible artifacts and output statistics separately from the simulator.
+failed before stream startup with `A backend-specific error has occurred: An unknown error unknown to the coreaudio-rs API occurred`. Formal hardware stress validation remains pending; device buffer negotiation, CoreAudio underruns and the ten-minute hardware stress result have not been measured. On a device host, audition all three effects at 64/128/256 frames, play notes through release, test instrument switch and panic with active echoes, and run `cargo run --release -- stress --instrument glass-tide-echo --seconds 600`. Record device negotiation, callback timing and output statistics separately from the simulator.

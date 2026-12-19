@@ -8,7 +8,7 @@ This document is a lightweight coordination snapshot, not an implementation spec
 
 - Repository: [mafo02/patchwork](https://github.com/mafo02/patchwork).
 - M2.7: implementation complete and validated; local commit on `main`, not pushed.
-- Acceptance: deterministic/offline validation and performance comparison recorded below; physical effect listening and CoreAudio stress acceptance remain pending.
+- Acceptance: maintainer subjective musical acceptance is complete. Deterministic/offline validation and response comparisons are recorded below; formal CoreAudio hardware stress validation remains pending.
 - Next planned milestone: M2.8 — reverb and spatial processing.
 - Primary development and listening platform: macOS ARM64, Apple M1.
 - Technology: native Rust, Cargo, CPAL, Clap; Ratatui/Crossterm only for limited audition until M4. Consult the current pinned toolchain in the repository.
@@ -40,13 +40,16 @@ M2.6 baseline figures are in [M2.6 engineering notes](dsp/rust-m2.6.md). M2.7 be
 Key M2.6 finding addressed during M2.7: the response benchmark accidentally assigned `tremor-stereo` effects to every instrument-bank entry. M2.7 fixes the per-entry ID mapping; historical response bank-switch numbers need that context.
 
 - Three legacy WAV demonstrations match M2.5 byte for byte.
-- `cargo fmt --all -- --check`, `cargo test` (63 library tests and 11 binary tests), `cargo clippy --all-targets -- -D warnings`, `cargo build --release` and `make test` passed.
+- `cargo fmt --all -- --check`, `cargo test` and `make test` passed (65 library tests and 12 binary tests); `cargo clippy --all-targets -- -D warnings` and `cargo build --release` passed.
 - Five M2.7 demonstrations rendered; all had zero clips and nonfinite samples. `delay-tour` rendered byte-identically twice. The six-second `echo-tails` render peaked at −25.87 dBFS.
+- Review follow-up corrected Signal Drift Echo's double-scaled delay modulation and enforced exact one-frame minimum Delay behavior from 8–384 kHz; regression tests cover both.
+- `ping-pong` and `modulated-delay` now use distinct sparse-short and sustained-long note schedules. Their 9 s / 18 s Release renders had peak/RMS 0.23498/0.03837 and 0.29042/0.07605, with zero clips/nonfinites.
+- Release `rapid-run` comparisons for Glass Tide and Glass Tide Echo at 128/256 frames each applied all 877 commands. Callback p50/p99 were 1,973/2,622 μs vs 2,047/2,647 μs at 128; 3,921/5,043 μs vs 4,035/5,047 μs at 256. Full percentiles, maxima and simulated deadline counts are recorded in [M2.7 engineering notes](dsp/rust-m2.7.md).
 - Three-run release benchmarks cover seven instruments at 0/1/4/16/32 voices. Existing comparable M2.6 paths remained within the 10% investigation threshold; see the full table and caveats in [M2.7 engineering notes](dsp/rust-m2.7.md).
 - Four representative M2.6 WAVs (dry arpeggio/modulation plus existing stereo motion/parallel) match M2.7 byte-for-byte.
 - Populated-history panic recovery simulation at 128/256 frames had zero deadline misses and max callbacks 53.75/57.04 μs. Glass Tide Echo `rapid-run` had 308 misses at 128 frames and 43 at 256 frames; its 256-frame p99 was 5.106 ms against a 5.333 ms simulated deadline. This is a paced simulation and indicates the Glass Tide voice graph is CPU-heavy under that event load.
 
-`system_profiler SPAudioDataType` returned an empty Devices list. Live audition failed before stream startup with the CoreAudio backend message `An unknown error unknown to the coreaudio-rs API occurred`. No hardware acceptance is claimed. On a device host, acceptance must cover stereo separation, feedback decay, effect tails, switching/panic, 64/128/256-frame audition and ten-minute stress.
+The maintainer has completed subjective musical acceptance. `system_profiler SPAudioDataType` returned an empty Devices list; live audition failed before stream startup with the CoreAudio backend message `An unknown error unknown to the coreaudio-rs API occurred`. Formal hardware stress validation remains pending. On a device host, validate stereo separation, feedback decay, effect tails, switching/panic, 64/128/256-frame audition and ten-minute stress.
 
 Suggested starting commands on the maintainer's Mac:
 

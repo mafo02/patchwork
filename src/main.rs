@@ -692,7 +692,23 @@ fn demo(name: &str, sr: u32) -> Result<(Vec<NoteEvent>, f32), String> {
         }).collect(),
         "stereo-motion" => [60,64,67,72,67,64].iter().enumerate().map(|(i,&note)|NoteEvent{sample:i as u64*sr as u64*2,note,on:true,velocity:0.72,gate_frames:sr as u64*3/2}).collect(),
         "parallel-effects" => [48,55,60,64].iter().enumerate().map(|(i,&note)|NoteEvent{sample:i as u64*sr as u64*2,note,on:true,velocity:0.72,gate_frames:sr as u64*3/2}).collect(),
-        "delay-tour" | "ping-pong" | "modulated-delay" => [60, 67, 64, 72, 67, 60].iter().enumerate().map(|(i,&note)|NoteEvent{sample:i as u64*sr as u64*2/3,note,on:true,velocity:0.82,gate_frames:sr as u64/3}).collect(),
+        // Sparse short notes let the cross-channel ping-pong repeats speak.
+        "ping-pong" => [(0, 60), (2, 67), (4, 64), (6, 72)].iter().map(|(second, note)| NoteEvent {
+            sample: *second as u64 * sr as u64,
+            note: *note,
+            on: true,
+            velocity: 0.82,
+            gate_frames: sr as u64 / 4,
+        }).collect(),
+        // Longer held notes expose the slow ±8 ms delay-time drift.
+        "modulated-delay" => [(0, 60), (3, 67), (6, 64), (9, 72), (12, 67), (15, 60)].iter().map(|(second, note)| NoteEvent {
+            sample: *second as u64 * sr as u64,
+            note: *note,
+            on: true,
+            velocity: 0.82,
+            gate_frames: sr as u64 * 5 / 2,
+        }).collect(),
+        "delay-tour" => [60, 67, 64, 72, 67, 60].iter().enumerate().map(|(i,&note)|NoteEvent{sample:i as u64*sr as u64*2/3,note,on:true,velocity:0.82,gate_frames:sr as u64/3}).collect(),
         "echo-tails" => vec![NoteEvent{sample:0,note:60,on:true,velocity:0.9,gate_frames:sr as u64*4/5}],
         "chorus-pad" => [48,55,60,64].iter().map(|&note|NoteEvent{sample:0,note,on:true,velocity:0.72,gate_frames:sr as u64*9}).collect(),
         _ => return Err("demos: oscillator-tour, arpeggio, polyphony, graph-comparison, detuning, sub-oscillator, parameter-movement, filter-tour, cutoff-sweep, cutoff-sweep-resonant, bass-phrase, pad-progression, resonant-lead, noise-percussion, modulation-tour, delayed-vibrato, pulse-width-sweep, evolving-pad, random-steps, rhythmic-modulation, stereo-motion, parallel-effects, delay-tour, ping-pong, chorus-pad, echo-tails, modulated-delay".into()),
@@ -715,7 +731,8 @@ fn demo(name: &str, sr: u32) -> Result<(Vec<NoteEvent>, f32), String> {
             "rhythmic-modulation" => 9.0,
             "stereo-motion" | "parallel-effects" => 14.0,
             "delay-tour" => 8.0,
-            "ping-pong" | "modulated-delay" => 10.0,
+            "ping-pong" => 9.0,
+            "modulated-delay" => 18.0,
             "chorus-pad" => 12.0,
             "echo-tails" => 6.0,
             _ => 8.,
@@ -1326,5 +1343,36 @@ fn main() {
     if let Err(e) = run() {
         eprintln!("patchwork: {e}");
         std::process::exit(2)
+    }
+}
+
+#[cfg(test)]
+mod demo_tests {
+    use super::demo;
+
+    #[test]
+    fn ping_pong_and_modulated_delay_demonstrations_have_distinct_phrasing() {
+        let (ping_pong, ping_duration) = demo("ping-pong", 48_000).unwrap();
+        let (modulated, modulated_duration) = demo("modulated-delay", 48_000).unwrap();
+        assert_eq!(ping_pong.len(), 4);
+        assert_eq!(
+            ping_pong
+                .iter()
+                .map(|event| event.sample)
+                .collect::<Vec<_>>(),
+            [0, 96_000, 192_000, 288_000]
+        );
+        assert_eq!(ping_pong[0].gate_frames, 12_000);
+        assert_eq!(ping_duration, 9.0);
+        assert_eq!(modulated.len(), 6);
+        assert_eq!(
+            modulated
+                .iter()
+                .map(|event| event.sample)
+                .collect::<Vec<_>>(),
+            [0, 144_000, 288_000, 432_000, 576_000, 720_000]
+        );
+        assert_eq!(modulated[0].gate_frames, 120_000);
+        assert_eq!(modulated_duration, 18.0);
     }
 }

@@ -1,15 +1,15 @@
 # Patchwork — project state
 
-Snapshot: 2026-12-19, following the M2.6 push to `main`.
+Snapshot: 2026-12-19, M2.7 implemented and validated on local `main`.
 
 This document is a lightweight coordination snapshot, not an implementation specification. Check the current repository before using it for milestone decisions.
 
 ## Current position
 
 - Repository: [mafo02/patchwork](https://github.com/mafo02/patchwork).
-- M2.6: implemented and pushed (maintainer confirmation; repository documentation reviewed).
-- Acceptance: offline validation and paced responsiveness measurements reported; physical audio acceptance remains pending.
-- Next planned milestone: M2.7 — time-domain effects (delay and chorus).
+- M2.7: implementation complete and validated; local commit on `main`, not pushed.
+- Acceptance: deterministic/offline validation and performance comparison recorded below; physical effect listening and CoreAudio stress acceptance remain pending.
+- Next planned milestone: M2.8 — reverb and spatial processing.
 - Primary development and listening platform: macOS ARM64, Apple M1.
 - Technology: native Rust, Cargo, CPAL, Clap; Ratatui/Crossterm only for limited audition until M4. Consult the current pinned toolchain in the repository.
 
@@ -23,6 +23,7 @@ This document is a lightweight coordination snapshot, not an implementation spec
 | M2.3–M2.4 | Keyboard audition, live command handling and responsiveness measurements. |
 | M2.5 | Per-voice modulation, typed control composition and evolving reference instruments. |
 | M2.6 | Atomic instrument definitions, independent stereo effect graphs, shared free-running modulation, serial/parallel routing and a pre-master output boundary. |
+| M2.7 | Preallocated fractional delay, stereo Delay/Chorus, independent effect tails and three reference instruments. |
 
 ## Current architecture
 
@@ -30,38 +31,37 @@ An atomic instrument combines a mono voice graph and optional stereo effects gra
 
 Signal flow: voice execution → calibrated polyphonic sum → stereo conversion → instrument effects graph → pre-master stereo output → engine-wide master output.
 
-The stereo graph ticks once per output frame even when no voices are active. It supports explicit mixers for parallel routing and rejects graph-level cycles. Ordinary note release continues instrument processing; hard panic and audition switching can reset effect state after fade. Master gain and the final output ceiling are applied once, after any audition crossfade.
+The stereo graph ticks once per output frame even when no voices are active. It supports explicit mixers for parallel routing and rejects graph-level cycles. Ordinary note release continues instrument processing; hard panic and audition switching reset effect history after fade in O(1). Delay storage is preallocated, bounded to 16 MiB per graph, and accounted outside the polyphonic voice pool. Master gain and the final output ceiling are applied once, after any audition crossfade.
 
-M2.6 adds stereo gain, balance, mixer and shared control modules; it does not yet add delay, chorus or reverb.
+## M2.6 baseline and M2.7 validation
 
-## M2.6 validation summary
+M2.6 baseline figures are in [M2.6 engineering notes](dsp/rust-m2.6.md). M2.7 before/after figures, actual checks and deviations are in [M2.7 engineering notes](dsp/rust-m2.7.md).
 
-Reported in [M2.6 engineering notes](https://github.com/mafo02/patchwork/blob/main/docs/dsp/rust-m2.6.md):
+Key M2.6 finding addressed during M2.7: the response benchmark accidentally assigned `tremor-stereo` effects to every instrument-bank entry. M2.7 fixes the per-entry ID mapping; historical response bank-switch numbers need that context.
 
 - Three legacy WAV demonstrations match M2.5 byte for byte.
-- Two new stereo demonstrations report zero clipping and zero nonfinite samples at their documented settings.
-- Reported single-run legacy throughput (32 voices, 48 kHz, Apple M1): Baseline 11.77× → 12.63× real time; Velvet Circuit 8.99× → 9.00×; Velvet Circuit II 3.51× → 3.52×.
-- New stereo variants: Velvet Circuit Stereo 8.81× and Tremor Stereo 6.71× real time. These are offline measurements, not real-time guarantees.
-- Paced simulation at 256 frames recorded no deadline exceedances in the four reported workloads; at 128 frames, rapid-run and polyphonic workloads recorded 4 and 9 respectively. No command, timing or observation drops were reported.
-- Dense stress renders can clip at unity gain; musical demos and stress workloads have distinct acceptance purposes.
+- `cargo fmt --all -- --check`, `cargo test` (63 library tests and 11 binary tests), `cargo clippy --all-targets -- -D warnings`, `cargo build --release` and `make test` passed.
+- Five M2.7 demonstrations rendered; all had zero clips and nonfinite samples. `delay-tour` rendered byte-identically twice. The six-second `echo-tails` render peaked at −25.87 dBFS.
+- Three-run release benchmarks cover seven instruments at 0/1/4/16/32 voices. Existing comparable M2.6 paths remained within the 10% investigation threshold; see the full table and caveats in [M2.7 engineering notes](dsp/rust-m2.7.md).
+- Four representative M2.6 WAVs (dry arpeggio/modulation plus existing stereo motion/parallel) match M2.7 byte-for-byte.
+- Populated-history panic recovery simulation at 128/256 frames had zero deadline misses and max callbacks 53.75/57.04 μs. Glass Tide Echo `rapid-run` had 308 misses at 128 frames and 43 at 256 frames; its 256-frame p99 was 5.106 ms against a 5.333 ms simulated deadline. This is a paced simulation and indicates the Glass Tide voice graph is CPU-heavy under that event load.
 
-Physical validation was blocked by the absence of an audio device in the implementation environment. Pending: stereo listening, 64/128/256-frame CoreAudio audition of both stereo instruments, and ten-minute hardware stress.
+`system_profiler SPAudioDataType` returned an empty Devices list. Live audition failed before stream startup with the CoreAudio backend message `An unknown error unknown to the coreaudio-rs API occurred`. No hardware acceptance is claimed. On a device host, acceptance must cover stereo separation, feedback decay, effect tails, switching/panic, 64/128/256-frame audition and ten-minute stress.
 
 Suggested starting commands on the maintainer's Mac:
 
 ```sh
-cargo run --release -- audition --instrument velvet-circuit-stereo --buffer-frames 128 --diagnostics
-cargo run --release -- audition --instrument tremor-stereo --buffer-frames 128 --diagnostics
-cargo run --release -- stress --instrument velvet-circuit-stereo --seconds 600
+cargo run --release -- audition --instrument velvet-circuit-chorus --buffer-frames 128 --diagnostics
+cargo run --release -- audition --instrument glass-tide-echo --buffer-frames 128 --diagnostics
+cargo run --release -- audition --instrument signal-drift-echo --buffer-frames 128 --diagnostics
+cargo run --release -- stress --instrument glass-tide-echo --seconds 600
 ```
-
-The above is a documentation review, not an independent rerun of the tests or a complete source-code audit.
 
 ## Direction and next decisions
 
 Agreed: complete the instrument effects pipeline before exposing interactive patch editing. Prefer precise, reusable instruments and then compose complete named instruments rather than flattening every DSP module into a huge graph.
 
-M2.7 planning proposal (not yet a specification): introduce preallocated fractional delay lines, stereo and ping-pong delay, modulated delay and chorus; keep feedback internal to modules so the graph remains acyclic; demonstrate naturally decaying effect tails after voice release. Define reset semantics, bounded memory, interpolation, modulation limits, tests and performance targets in the milestone specification.
+Keep the instrument graph and engine master as distinct lifecycle stages. Effect modules own their buffers and state; graph feedback stays local to Delay so the graph remains acyclic.
 
 Future named composition should permit a parent such as "Full Mental Overdrive" to contain three independent instances of "Velvet Circuit". Repeated references share immutable definitions, not mutable voices, modulation or effects state. The parent mixes child pre-master stereo outputs and may apply its own effects. Recursive composition, layer controls, resource limits and definition format remain future design/implementation work.
 

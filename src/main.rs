@@ -228,6 +228,8 @@ enum Command {
         instrument: String,
         #[arg(long, default_value_t = 32)]
         voices: u8,
+        #[arg(long, default_value_t = false)]
+        populate_delay_history: bool,
     },
     Spectral,
     Stress {
@@ -261,6 +263,12 @@ enum Command {
         seconds: u32,
         #[arg(long)]
         json_output: Option<PathBuf>,
+        #[arg(
+            long,
+            default_value_t = false,
+            help = "Prewarm the selected delay using 2-second buffer capacity before panic/switch measurements"
+        )]
+        populate_delay_history: bool,
     },
 }
 #[derive(Subcommand)]
@@ -287,6 +295,9 @@ fn make_engine(
         match demo_name {
             Some("stereo-motion") => "velvet-circuit-stereo",
             Some("parallel-effects") => "tremor-stereo",
+            Some("chorus-pad") => "velvet-circuit-chorus",
+            Some("delay-tour" | "echo-tails") => "glass-tide-echo",
+            Some("ping-pong" | "modulated-delay") => "signal-drift-echo",
             Some("modulation-tour" | "evolving-pad") => "velvet-circuit-ii",
             Some("delayed-vibrato" | "pulse-width-sweep") => "sid-ghost",
             Some("random-steps") => "signal-drift",
@@ -681,7 +692,10 @@ fn demo(name: &str, sr: u32) -> Result<(Vec<NoteEvent>, f32), String> {
         }).collect(),
         "stereo-motion" => [60,64,67,72,67,64].iter().enumerate().map(|(i,&note)|NoteEvent{sample:i as u64*sr as u64*2,note,on:true,velocity:0.72,gate_frames:sr as u64*3/2}).collect(),
         "parallel-effects" => [48,55,60,64].iter().enumerate().map(|(i,&note)|NoteEvent{sample:i as u64*sr as u64*2,note,on:true,velocity:0.72,gate_frames:sr as u64*3/2}).collect(),
-        _ => return Err("demos: oscillator-tour, arpeggio, polyphony, graph-comparison, detuning, sub-oscillator, parameter-movement, filter-tour, cutoff-sweep, cutoff-sweep-resonant, bass-phrase, pad-progression, resonant-lead, noise-percussion, modulation-tour, delayed-vibrato, pulse-width-sweep, evolving-pad, random-steps, rhythmic-modulation, stereo-motion, parallel-effects".into()),
+        "delay-tour" | "ping-pong" | "modulated-delay" => [60, 67, 64, 72, 67, 60].iter().enumerate().map(|(i,&note)|NoteEvent{sample:i as u64*sr as u64*2/3,note,on:true,velocity:0.82,gate_frames:sr as u64/3}).collect(),
+        "echo-tails" => vec![NoteEvent{sample:0,note:60,on:true,velocity:0.9,gate_frames:sr as u64*4/5}],
+        "chorus-pad" => [48,55,60,64].iter().map(|&note|NoteEvent{sample:0,note,on:true,velocity:0.72,gate_frames:sr as u64*9}).collect(),
+        _ => return Err("demos: oscillator-tour, arpeggio, polyphony, graph-comparison, detuning, sub-oscillator, parameter-movement, filter-tour, cutoff-sweep, cutoff-sweep-resonant, bass-phrase, pad-progression, resonant-lead, noise-percussion, modulation-tour, delayed-vibrato, pulse-width-sweep, evolving-pad, random-steps, rhythmic-modulation, stereo-motion, parallel-effects, delay-tour, ping-pong, chorus-pad, echo-tails, modulated-delay".into()),
     };
     Ok((
         events,
@@ -700,6 +714,10 @@ fn demo(name: &str, sr: u32) -> Result<(Vec<NoteEvent>, f32), String> {
             "evolving-pad" => 19.0,
             "rhythmic-modulation" => 9.0,
             "stereo-motion" | "parallel-effects" => 14.0,
+            "delay-tour" => 8.0,
+            "ping-pong" | "modulated-delay" => 10.0,
+            "chorus-pad" => 12.0,
+            "echo-tails" => 6.0,
             _ => 8.,
         },
     ))
@@ -911,7 +929,7 @@ fn run() -> Result<(), String> {
     match Cli::parse().cmd {
         Command::Demos => {
             println!(
-                "oscillator-tour\narpeggio\npolyphony\ngraph-comparison\ndetuning\nsub-oscillator\nparameter-movement\nfilter-tour\ncutoff-sweep\ncutoff-sweep-resonant\nbass-phrase\npad-progression\nresonant-lead\nnoise-percussion\nmodulation-tour\ndelayed-vibrato\npulse-width-sweep\nevolving-pad\nrandom-steps\nrhythmic-modulation\nstereo-motion\nparallel-effects"
+                "oscillator-tour\narpeggio\npolyphony\ngraph-comparison\ndetuning\nsub-oscillator\nparameter-movement\nfilter-tour\ncutoff-sweep\ncutoff-sweep-resonant\nbass-phrase\npad-progression\nresonant-lead\nnoise-percussion\nmodulation-tour\ndelayed-vibrato\npulse-width-sweep\nevolving-pad\nrandom-steps\nrhythmic-modulation\nstereo-motion\nparallel-effects\ndelay-tour\nping-pong\nchorus-pad\necho-tails\nmodulated-delay"
             );
             Ok(())
         }
@@ -980,8 +998,10 @@ fn run() -> Result<(), String> {
             if let Some(effects) = patchwork::graph::stereo_effect_graph(&name) {
                 let effects = effects.compile(48_000.0).map_err(|e| e.to_string())?;
                 println!(
-                    "stereo effects graph: {} modules; state: {} bytes",
+                    "stereo effects graph: {} modules; compiled graph: {} bytes; runtime state: {} bytes; combined: {} bytes",
                     effects.module_count(),
+                    effects.compiled_storage_bytes(),
+                    effects.runtime_state_bytes(),
                     effects.memory_bytes()
                 );
                 for module in effects.modules() {
@@ -1112,6 +1132,7 @@ fn run() -> Result<(), String> {
             buffer_frames,
             seconds,
             json_output,
+            populate_delay_history,
         } => {
             let _ = response_bench::run_response_benchmark(
                 workload,
@@ -1119,6 +1140,7 @@ fn run() -> Result<(), String> {
                 buffer_frames,
                 seconds,
                 json_output.as_deref(),
+                populate_delay_history,
             )?;
             Ok(())
         }
@@ -1149,7 +1171,11 @@ fn run() -> Result<(), String> {
             );
             Ok(())
         }
-        Command::Bench { instrument, voices } => {
+        Command::Bench {
+            instrument,
+            voices,
+            populate_delay_history,
+        } => {
             if voices as usize > patchwork::VOICES {
                 return Err("bench voices must be in 0..=32".into());
             }
@@ -1176,8 +1202,27 @@ fn run() -> Result<(), String> {
             let compile_time = compile_start.elapsed().as_secs_f64();
             let memory = prepared.voice_memory_bytes();
             let effects_memory = prepared.effects_memory_bytes();
+            let effects_graph_memory = prepared.effects_graph_memory_bytes();
+            let effects_runtime_memory = prepared.effects_runtime_state_bytes();
             let prepare_start = Instant::now();
             let mut e = prepared.instantiate(48000., 1.0)?;
+            if populate_delay_history {
+                if patchwork::graph::stereo_effect_graph(&instrument).is_none() {
+                    return Err("--populate-delay-history requires an effect instrument".into());
+                }
+                e.note_on(60, None)?;
+                let mut warm = vec![0.0; 512];
+                for _ in 0..(48_000 * 2 / 256) {
+                    e.render(&mut warm)?;
+                }
+                e.note_off(60);
+                for _ in 0..(48_000 * 3 / 256) {
+                    e.render(&mut warm)?;
+                }
+                if e.active_voices() != 0 {
+                    return Err("delay-history warmup did not release all voices".into());
+                }
+            }
             let prepare_time = prepare_start.elapsed().as_secs_f64();
             for n in 36..36 + voices {
                 e.note_on(n, None)?
@@ -1207,7 +1252,7 @@ fn run() -> Result<(), String> {
             audition_bank_memory += 2 * 256 * 2 * std::mem::size_of::<f32>();
             print_output_statistics("Benchmark output", e.output_statistics());
             println!(
-                "instrument={instrument} voices={voices} frames={frames} block_frames=256 voice_state={memory}B effects_state={effects_memory}B cutoff_lookup={lookup_memory}B prepared_state_total={}B audition_bank_runtime_dsp_and_scratch={}B compile={compile_time:.6}s prepare={prepare_time:.6}s render_10s={t:.6}s throughput={:.2}x",
+                "instrument={instrument} voices={voices} frames={frames} block_frames=256 voice_state={memory}B effects_graph={effects_graph_memory}B effects_runtime_state={effects_runtime_memory}B effects_total={effects_memory}B cutoff_lookup={lookup_memory}B prepared_state_total={}B audition_bank_runtime_dsp_and_scratch={}B delay_history_populated={populate_delay_history} compile={compile_time:.6}s prepare={prepare_time:.6}s render_10s={t:.6}s throughput={:.2}x",
                 memory + effects_memory + lookup_memory,
                 audition_bank_memory,
                 10. / t

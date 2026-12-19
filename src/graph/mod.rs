@@ -1843,6 +1843,8 @@ pub fn reference_instruments(preset: &crate::Preset) -> Vec<(&'static str, Graph
         0.32,
     );
     let tremor_stereo = tremor.clone();
+    let glass_tide_echo = glass_tide.clone();
+    let signal_drift_echo = signal_drift.clone();
     vec![
         ("baseline", baseline),
         ("twin", twin),
@@ -1858,6 +1860,9 @@ pub fn reference_instruments(preset: &crate::Preset) -> Vec<(&'static str, Graph
         ("tremor", tremor),
         ("velvet-circuit-stereo", velvet_circuit.clone()),
         ("tremor-stereo", tremor_stereo),
+        ("velvet-circuit-chorus", velvet_circuit.clone()),
+        ("glass-tide-echo", glass_tide_echo),
+        ("signal-drift-echo", signal_drift_echo),
     ]
 }
 
@@ -1872,7 +1877,108 @@ pub fn stereo_effect_graph(name: &str) -> Option<stereo::StereoGraphDef> {
         to: to.into(),
         input,
     };
-    let modules = if name == "velvet-circuit-stereo" {
+    let modules = if name == "velvet-circuit-chorus" {
+        vec![
+            M {
+                id: "input".into(),
+                kind: K::Input,
+            },
+            M {
+                id: "chorus".into(),
+                kind: K::Chorus {
+                    base_ms: 18.0,
+                    depth_ms: 2.5,
+                    rate_hz: 0.35,
+                    phase_offset_cycles: 0.25,
+                    wet: 0.35,
+                },
+            },
+            M {
+                id: "output".into(),
+                kind: K::Output,
+            },
+        ]
+    } else if name == "glass-tide-echo" {
+        vec![
+            M {
+                id: "input".into(),
+                kind: K::Input,
+            },
+            M {
+                id: "delay".into(),
+                kind: K::Delay {
+                    left_seconds: 0.28,
+                    right_seconds: 0.42,
+                    max_seconds: 0.5,
+                    feedback: 0.45,
+                    wet: 0.30,
+                    cross_channel: false,
+                    modulation_depth_seconds: 0.0,
+                },
+            },
+            M {
+                id: "output".into(),
+                kind: K::Output,
+            },
+        ]
+    } else if name == "signal-drift-echo" {
+        vec![
+            M {
+                id: "input".into(),
+                kind: K::Input,
+            },
+            M {
+                id: "dry".into(),
+                kind: K::Gain { gain: 0.72 },
+            },
+            M {
+                id: "send".into(),
+                kind: K::Balance { position: -1.0 },
+            },
+            M {
+                id: "clock".into(),
+                kind: K::Lfo {
+                    rate_hz: 0.19,
+                    waveform: crate::dsp::modulation::LfoWaveform::Sine,
+                    polarity: crate::dsp::modulation::LfoPolarity::Bipolar,
+                },
+            },
+            M {
+                id: "depth".into(),
+                kind: K::ControlScale {
+                    scale: 0.008,
+                    offset: 0.0,
+                    unit: U::Bipolar,
+                },
+            },
+            M {
+                id: "delay".into(),
+                kind: K::Delay {
+                    left_seconds: 0.33,
+                    right_seconds: 0.33,
+                    max_seconds: 0.36,
+                    feedback: 0.55,
+                    wet: 1.0,
+                    cross_channel: true,
+                    modulation_depth_seconds: 0.008,
+                },
+            },
+            M {
+                id: "wet".into(),
+                kind: K::Gain { gain: 0.46 },
+            },
+            M {
+                id: "mix".into(),
+                kind: K::Mixer {
+                    gains: vec![1.0, 1.0],
+                },
+            },
+            M {
+                id: "output".into(),
+                kind: K::Output,
+            },
+        ]
+    } else if name == "velvet-circuit-stereo" {
         vec![
             M {
                 id: "input".into(),
@@ -1967,7 +2073,40 @@ pub fn stereo_effect_graph(name: &str) -> Option<stereo::StereoGraphDef> {
     } else {
         return None;
     };
-    let connections = if name == "velvet-circuit-stereo" {
+    let connections = if name == "velvet-circuit-chorus" || name == "glass-tide-echo" {
+        vec![
+            c(
+                "input",
+                if name == "velvet-circuit-chorus" {
+                    "chorus"
+                } else {
+                    "delay"
+                },
+                0,
+            ),
+            c(
+                if name == "velvet-circuit-chorus" {
+                    "chorus"
+                } else {
+                    "delay"
+                },
+                "output",
+                0,
+            ),
+        ]
+    } else if name == "signal-drift-echo" {
+        vec![
+            c("input", "dry", 0),
+            c("input", "send", 0),
+            c("send", "delay", 0),
+            c("clock", "depth", 0),
+            c("depth", "delay", 1),
+            c("delay", "wet", 0),
+            c("dry", "mix", 0),
+            c("wet", "mix", 1),
+            c("mix", "output", 0),
+        ]
+    } else if name == "velvet-circuit-stereo" {
         vec![
             c("input", "balance", 0),
             c("motion", "depth", 0),
@@ -3216,8 +3355,12 @@ impl GraphEngine {
         }
         Ok(())
     }
-    pub fn set_stereo_effects(&mut self, graph: stereo::CompiledStereoGraph) {
+    pub fn set_stereo_effects(&mut self, graph: stereo::CompiledStereoGraph) -> Result<(), String> {
+        if graph.sample_rate() != self.sample_rate {
+            return Err("stereo effects sample rate does not match engine".into());
+        }
         self.stereo_effects = Some(graph.instantiate());
+        Ok(())
     }
     pub fn clear_stereo_effects(&mut self) {
         self.stereo_effects = None;
@@ -4197,6 +4340,7 @@ impl InstrumentDefinition {
                 .as_ref()
                 .map(|g| g.compile(sample_rate))
                 .transpose()?,
+            sample_rate,
         })
     }
 }
@@ -4205,13 +4349,19 @@ pub struct PreparedInstrumentDefinition {
     pub id: String,
     voice_graph: CompiledGraph,
     effects_graph: Option<stereo::CompiledStereoGraph>,
+    sample_rate: f32,
 }
 impl PreparedInstrumentDefinition {
     pub fn instantiate(&self, sample_rate: f32, master_gain: f32) -> Result<GraphEngine, String> {
+        if self.effects_graph.is_some() && self.sample_rate != sample_rate {
+            return Err(
+                "prepared stereo effects sample rate does not match requested engine rate".into(),
+            );
+        }
         let mut engine =
             GraphEngine::from_graph(sample_rate, self.voice_graph.clone(), master_gain)?;
         if let Some(graph) = &self.effects_graph {
-            engine.set_stereo_effects(graph.clone());
+            engine.set_stereo_effects(graph.clone())?;
         }
         Ok(engine)
     }
@@ -4222,5 +4372,15 @@ impl PreparedInstrumentDefinition {
         self.effects_graph
             .as_ref()
             .map_or(0, stereo::CompiledStereoGraph::memory_bytes)
+    }
+    pub fn effects_graph_memory_bytes(&self) -> usize {
+        self.effects_graph
+            .as_ref()
+            .map_or(0, stereo::CompiledStereoGraph::compiled_storage_bytes)
+    }
+    pub fn effects_runtime_state_bytes(&self) -> usize {
+        self.effects_graph
+            .as_ref()
+            .map_or(0, stereo::CompiledStereoGraph::runtime_state_bytes)
     }
 }

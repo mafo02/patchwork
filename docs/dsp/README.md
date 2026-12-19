@@ -1,5 +1,7 @@
 # M1 DSP and validation notebook
 
+> This notebook preserves the original Zig M1 engineering record. Current Rust effect design and measurements are in [M2.7 delay/chorus notes](rust-m2.7.md), with primitive, Delay and Chorus details in [delay-line](delay-line.md), [delay](delay.md) and [chorus](chorus.md).
+
 ## Build and commands
 
 Prerequisites on macOS ARM64 are Zig **0.17.1** (`.zig-version`), Apple Command Line Tools with the CoreAudio, AudioToolbox, AudioUnit and CoreFoundation SDKs, `make`, and the vendored miniaudio **0.11.26** at commit `877ea4a7c2601c7b0f2a44e83dfac42e6470fea6`. The Makefile rejects a different Zig version. The host links the macOS frameworks and miniaudio; no other runtime dependency is used. Zig's standard JSON parser needs compiler-rt, so the build emits it with `-fcompiler-rt`.

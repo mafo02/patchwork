@@ -1,6 +1,6 @@
 # Architecture
 
-Status: Core-first Rust engine with typed voice and instrument stereo graphs, responsive audition and independent instrument/master lifecycles, M2.6.
+Status: Core-first Rust engine with typed voice and instrument stereo graphs, responsive audition and independent instrument/master lifecycles, M2.7 time-domain effects.
 
 ## 1. Architectural intent
 
@@ -139,9 +139,9 @@ An `InstrumentDefinition` holds a stable catalogue identifier, one mono `GraphDe
 
 Each sample frame sums the calibrated mono voices and duplicates the sum to left and right. One stereo effects graph then processes that stereo frame. It has independent state and ticks once per output frame even when all voices are idle; shared LFOs are free-running from phase zero on preparation/reset. The compiler resolves typed stereo and control connections before rendering, supports deterministic serial and parallel paths, and rejects fan-in without a mixer, type/unit mismatches, invalid modules, cycles and graph limits beyond 64 modules or 128 edges.
 
-The initial audio modules are stereo gain, center-unity balance and a two-to-four-input stereo mixer. Balance uses the linear law `L' = L * (1 - max(p, 0))`, `R' = R * (1 + min(p, 0))`; center preserves both channels at unity, while the endpoints mute the opposite channel. The law preserves centered legacy levels, with a loudness dip for correlated mono near the edges. Shared controls use the existing sample-clock LFO and explicit bipolar/unitless units.
+The graph includes stereo gain, center-unity balance, mixer, Delay and Chorus modules. Delay uses one preallocated circular line per channel, supports independent or cross-channel feedback up to 0.95 and optional bipolar time modulation. Chorus uses two independently stored lines and a shared per-instance LFO with a configurable phase offset. Both use linear fractional interpolation and tick once per sample even when voices are idle. Aggregate delay storage is validated against 16 MiB per graph before runtime allocation. Resets invalidate history in O(1), so callback panic does not clear large arrays. Balance uses the linear law `L' = L * (1 - max(p, 0))`, `R' = R * (1 + min(p, 0))`; center preserves both channels at unity, while endpoints mute the opposite channel. Shared controls use the sample-clock LFO and explicit bipolar/unitless units.
 
-Instrument output is a pre-master stereo signal. `MasterOutput` applies smoothed user volume once, measures actual channel samples, replaces non-finite results and enforces the final ±0.95 ceiling. In audition, the old/new instrument pre-master outputs are crossfaded before this one master stage. The compatibility `Engine::render` API uses the same master processor for standalone/offline output. Hard panic clears instrument effects state after fade; ordinary note release continues to render the instrument graph through silence.
+Instrument output is a pre-master stereo signal. `MasterOutput` applies smoothed user volume once, measures actual channel samples, replaces non-finite results and enforces the final ±0.95 ceiling. In audition, the old/new instrument pre-master outputs are crossfaded before this one master stage. The compatibility `Engine::render` API uses the same master processor for standalone/offline output. Hard panic clears instrument effects state after fade; ordinary note release continues to render the instrument graph through silence. Delay/chorus buffers belong to each instrument instance, are independent of voice count and appear in runtime/audition-bank estimates. A prepared effect graph rejects an engine sample rate different from its compile rate.
 
 ### Composition principles
 
@@ -284,7 +284,7 @@ The terminal workspace must reuse the musical definitions and engine established
 - M2.4: Performance responsiveness and playability.
 - M2.5: Modulation and evolving sounds.
 - M2.6: Instrument-level stereo effects architecture.
-- M2.7: Time-domain effects (delay, chorus).
+- M2.7: Time-domain effects (fractional delay, stereo delay and chorus).
 - M2.8: Reverb and spatial processing.
 - M2.9: Dynamics and tonal processing.
 - M3.0: Named instrument composition.
@@ -293,7 +293,6 @@ The terminal workspace must reuse the musical definitions and engine established
 - M4: Terminal workspace.
 - M5: Tracker and pattern sequencing.
 - M6: Song arrangement, mixer and routing.
-- Later M3.x, if needed: Internal sequencers and further compound musical systems.
 - M7: Generative composition and cross-track interactions.
 
 Reference instruments are delivered incrementally with musical milestones, replacing the former standalone collection milestone. Later milestones require separate specifications.

@@ -36,6 +36,13 @@ test:
 	cargo run --release -- render --demo stereo-motion --output /tmp/patchwork-stereo-motion-b.wav
 	cmp /tmp/patchwork-stereo-motion-a.wav /tmp/patchwork-stereo-motion-b.wav
 	cargo run --release -- render --demo parallel-effects --output /tmp/patchwork-parallel-effects.wav
+	cargo run --release -- render --demo delay-tour --output /tmp/patchwork-delay-tour.wav
+	cargo run --release -- render --demo delay-tour --output /tmp/patchwork-delay-tour-repeat.wav
+	cmp /tmp/patchwork-delay-tour.wav /tmp/patchwork-delay-tour-repeat.wav
+	cargo run --release -- render --demo ping-pong --output /tmp/patchwork-ping-pong.wav
+	cargo run --release -- render --demo chorus-pad --output /tmp/patchwork-chorus-pad.wav
+	cargo run --release -- render --demo echo-tails --output /tmp/patchwork-echo-tails.wav
+	cargo run --release -- render --demo modulated-delay --output /tmp/patchwork-modulated-delay.wav
 	cargo run --release -- render --note A4 --volume 0.8 --output /tmp/patchwork-volume-override.wav
 	cargo run --release -- analyze --instrument foundation --note A4 --wave saw
 	cargo run --release -- presets validate soft-sine
@@ -50,28 +57,15 @@ bench-response:
 offline:
 	cargo run --release -- render --instrument velvet-circuit --demo pad-progression --output /tmp/patchwork-pad-progression.wav
 bench:
-	cargo run --release -- bench --instrument baseline
-	cargo run --release -- bench --instrument twin
-	cargo run --release -- bench --instrument foundation
-	cargo run --release -- bench --instrument deep-current
-	cargo run --release -- bench --instrument velvet-circuit
-	cargo run --release -- bench --instrument acid-wire
-	cargo run --release -- bench --instrument dust
-	cargo run --release -- bench --instrument filter-sweep
-	cargo run --release -- bench --instrument velvet-circuit-ii
-	cargo run --release -- bench --instrument sid-ghost
-	cargo run --release -- bench --instrument glass-tide
-	cargo run --release -- bench --instrument signal-drift
-	cargo run --release -- bench --instrument tremor
-	cargo run --release -- bench --instrument velvet-circuit-stereo --voices 0
-	cargo run --release -- bench --instrument velvet-circuit-stereo --voices 4
-	cargo run --release -- bench --instrument velvet-circuit-stereo --voices 32
-	cargo run --release -- bench --instrument tremor-stereo --voices 0
-	cargo run --release -- bench --instrument tremor-stereo --voices 4
-	cargo run --release -- bench --instrument tremor-stereo --voices 32
+	@for instrument in baseline velvet-circuit velvet-circuit-ii velvet-circuit-stereo velvet-circuit-chorus glass-tide-echo signal-drift-echo; do \
+	  for voices in 0 1 4 16 32; do \
+	    cargo run --release --quiet -- bench --instrument $$instrument --voices $$voices || exit $$?; \
+	  done; \
+	done
+	cargo run --release --quiet -- bench --instrument glass-tide-echo --voices 0 --populate-delay-history
 spectral:
 	cargo run --release -- spectral
 stress:
-	cargo run --release -- stress --instrument velvet-circuit-stereo --seconds 600
+	cargo run --release -- stress --instrument glass-tide-echo --seconds 600
 clean:
 	cargo clean

@@ -70,6 +70,40 @@ pub struct ResponseReport {
     pub limitations: Vec<String>,
 }
 
+fn prepare_instrument_bank(
+    preset: &Preset,
+    sample_rate: f32,
+    gain: f32,
+    max_delay_instrument: Option<&str>,
+) -> Result<(Vec<&'static str>, Vec<patchwork::graph::GraphEngine>), String> {
+    let mut names = Vec::new();
+    let mut engines = Vec::new();
+    for (id, definition) in reference_instruments(preset) {
+        let mut effects_graph = patchwork::graph::stereo_effect_graph(id);
+        if max_delay_instrument == Some(id)
+            && let Some(graph) = &mut effects_graph
+        {
+            // Measure reset with the full supported line capacity without changing audible times.
+            for module in &mut graph.modules {
+                if let patchwork::graph::stereo::StereoModuleKind::Delay { max_seconds, .. } =
+                    &mut module.kind
+                {
+                    *max_seconds = 2.0;
+                }
+            }
+        }
+        let prepared = patchwork::graph::InstrumentDefinition {
+            id: id.into(),
+            voice_graph: definition,
+            effects_graph,
+        }
+        .prepare(sample_rate)?;
+        engines.push(prepared.instantiate(sample_rate, gain)?);
+        names.push(id);
+    }
+    Ok((names, engines))
+}
+
 #[derive(Serialize)]
 pub struct EnvironmentReport {
     pub operating_system: String,
@@ -96,6 +130,8 @@ pub struct WorkloadReport {
     pub requested_measurement_seconds: Option<u32>,
     pub scheduled_commands: usize,
     pub synthetic_ui_frames: u64,
+    pub delay_history_prepopulated: bool,
+    pub maximum_delay_capacity_seconds: Option<f32>,
 }
 
 #[derive(Serialize)]
@@ -211,6 +247,7 @@ pub fn run_response_benchmark(
     requested_buffer_frames: Option<u32>,
     duration_seconds: u32,
     json_output: Option<&std::path::Path>,
+    populate_delay_history: bool,
 ) -> Result<ResponseReport, String> {
     if let Some(frames) = requested_buffer_frames
         && ![64, 128, 256, 512].contains(&frames)
@@ -230,18 +267,33 @@ pub fn run_response_benchmark(
         .iter()
         .position(|(name, _)| *name == instrument_name)
         .ok_or_else(|| format!("unknown instrument {instrument_name}"))?;
-    let mut engines = Vec::with_capacity(graph_definitions.len());
-    let names: Vec<_> = graph_definitions.iter().map(|(name, _)| *name).collect();
-    for (_, definition) in graph_definitions {
-        let id = names.last().copied().unwrap_or("");
-        let prepared = patchwork::graph::InstrumentDefinition {
-            id: id.to_string(),
-            voice_graph: definition,
-            effects_graph: patchwork::graph::stereo_effect_graph(id),
+    let (names, mut engines) = prepare_instrument_bank(
+        &preset,
+        RESPONSE_SAMPLE_RATE as f32,
+        0.7,
+        populate_delay_history.then_some(instrument_name),
+    )?;
+    if populate_delay_history {
+        if patchwork::graph::stereo_effect_graph(instrument_name).is_none() {
+            return Err("--populate-delay-history requires an effect instrument".into());
         }
-        .prepare(RESPONSE_SAMPLE_RATE as f32)?;
-        let engine = prepared.instantiate(RESPONSE_SAMPLE_RATE as f32, 0.7)?;
-        engines.push(engine);
+        let engine = &mut engines[selected];
+        engine.note_on(60, None)?;
+        let mut warm = vec![0.0_f32; 512];
+        for _ in 0..(RESPONSE_SAMPLE_RATE * 2 / 256) {
+            engine
+                .render_pre_master(&mut warm)
+                .map_err(str::to_string)?;
+        }
+        engine.note_off(60);
+        for _ in 0..(RESPONSE_SAMPLE_RATE * 3 / 256) {
+            engine
+                .render_pre_master(&mut warm)
+                .map_err(str::to_string)?;
+        }
+        if engine.active_voices() != 0 {
+            return Err("delay-history warmup did not release all voices".into());
+        }
     }
     let (mut client, mut audio) = realtime_channel(engines, selected, 0.7)?;
     let mut output = vec![0.0_f32; simulated_frames as usize * 2];
@@ -263,6 +315,7 @@ pub fn run_response_benchmark(
             output,
             names,
             json_output,
+            populate_delay_history,
         );
     }
 
@@ -386,9 +439,61 @@ pub fn run_response_benchmark(
         client.observation_drops(),
         audio.timing_drops(),
         audio_report,
+        populate_delay_history,
+        populate_delay_history.then_some(2.0),
     );
     output_report(&report, json_output)?;
     Ok(report)
+}
+
+#[cfg(test)]
+mod bank_tests {
+    use super::*;
+
+    #[test]
+    fn response_bank_attaches_effects_only_to_their_named_instruments() {
+        let (names, engines) =
+            prepare_instrument_bank(&Preset::default(), 48_000.0, 0.7, None).unwrap();
+        assert_eq!(names.len(), engines.len());
+        let memory: Vec<_> = engines
+            .iter()
+            .map(|engine| engine.stereo_effect_memory_bytes())
+            .collect();
+        for id in ["baseline", "glass-tide", "signal-drift"] {
+            let i = names.iter().position(|name| *name == id).unwrap();
+            assert_eq!(memory[i], 0, "{id} unexpectedly has effect buffers");
+        }
+        for id in [
+            "velvet-circuit-stereo",
+            "tremor-stereo",
+            "velvet-circuit-chorus",
+            "glass-tide-echo",
+            "signal-drift-echo",
+        ] {
+            let i = names.iter().position(|name| *name == id).unwrap();
+            assert!(memory[i] > 0, "{id} is missing effect state");
+        }
+    }
+
+    #[test]
+    fn maximum_delay_reset_workload_compiles_full_capacity_only_for_selected_instance() {
+        let (_, standard) =
+            prepare_instrument_bank(&Preset::default(), 48_000.0, 0.7, None).unwrap();
+        let (names, maximum) =
+            prepare_instrument_bank(&Preset::default(), 48_000.0, 0.7, Some("glass-tide-echo"))
+                .unwrap();
+        let index = names
+            .iter()
+            .position(|name| *name == "glass-tide-echo")
+            .unwrap();
+        assert!(
+            maximum[index].stereo_effect_memory_bytes()
+                - standard[index].stereo_effect_memory_bytes()
+                >= 500_000
+        );
+        let baseline = names.iter().position(|name| *name == "baseline").unwrap();
+        assert_eq!(maximum[baseline].stereo_effect_memory_bytes(), 0);
+    }
 }
 
 fn make_stimuli(workload: ResponseWorkload, sample_rate: u32, instruments: usize) -> Vec<Stimulus> {
@@ -530,6 +635,7 @@ fn saturation_report(
     mut output: Vec<f32>,
     _names: Vec<&str>,
     json_output: Option<&std::path::Path>,
+    delay_history_prepopulated: bool,
 ) -> Result<ResponseReport, String> {
     let start = Instant::now();
     let mut published = 0_u64;
@@ -612,6 +718,8 @@ fn saturation_report(
             held_voices_at_end: audio.held_voices(),
             recovered_after_panic: Some(recovered && audio.active_voices() == 0),
         },
+        delay_history_prepopulated,
+        delay_history_prepopulated.then_some(2.0),
     );
     output_report(&report, json_output)?;
     Ok(report)
@@ -733,6 +841,8 @@ fn make_report(
     observation_drops: u64,
     timing_sample_drops: u64,
     audio_statistics: AudioReport,
+    delay_history_prepopulated: bool,
+    maximum_delay_capacity_seconds: Option<f32>,
 ) -> ResponseReport {
     ResponseReport {
         schema_version: 1,
@@ -759,6 +869,8 @@ fn make_report(
             requested_measurement_seconds,
             scheduled_commands,
             synthetic_ui_frames,
+            delay_history_prepopulated,
+            maximum_delay_capacity_seconds,
         },
         command_counts,
         latency_statistics,

@@ -6,7 +6,7 @@ Start the live keyboard audition with:
 cargo run --release -- audition
 ```
 
-Use `--instrument velvet-circuit-stereo`, `--preset soft-sine`, `--octave 1` or `--volume 0.7` to choose an instrument, compatible preset, starting octave or master level. Arrow-key selection includes the five M2.5 instruments and the M2.6 variants Velvet Circuit Stereo and Tremor Stereo. The stereo variants use a shared instrument LFO after voice summation, so all notes move together. There is no modulation editing screen.
+Use `--instrument velvet-circuit-chorus`, `--preset soft-sine`, `--octave 1` or `--volume 0.7` to choose an instrument, compatible preset, starting octave or master level. Arrow-key selection includes the M2.5 instruments, M2.6 stereo instruments, and M2.7 Velvet Circuit Chorus, Glass Tide Echo and Signal Drift Echo. Their effect memory and modulation are independent per instrument instance. There is no effects editing screen.
 
 ## Play notes
 
@@ -48,6 +48,20 @@ cargo run --release -- audition --buffer-frames 128 --diagnostics
 Allowed sizes are 64, 128, 256 and 512 frames. If the device cannot accept the request, stream creation reports the error. The interface shows the requested buffer and actual callback frame minimum, average and maximum. `--diagnostics` prints callback counts, audio errors and command latency percentiles after quitting.
 
 Normal note release lets the instrument effects graph continue processing silent input. Switching instruments fades over 128 frames, then clears the old instrument. Esc performs a hard panic: it fades the active output and clears voices plus instrument effect state so residual state cannot return.
+
+## Delay and chorus examples
+
+```sh
+cargo run --release -- play --demo delay-tour
+cargo run --release -- play --demo ping-pong
+cargo run --release -- play --demo chorus-pad
+cargo run --release -- render --demo echo-tails --output echo-tails.wav
+cargo run --release -- render --demo modulated-delay --output modulated-delay.wav
+cargo run --release -- bench --instrument glass-tide-echo --voices 0 --populate-delay-history
+cargo run --release -- bench-response --instrument glass-tide-echo --workload saturation --buffer-frames 128 --populate-delay-history
+```
+
+The CLI also supports `patchwork bench --instrument glass-tide-echo --voices 0 --populate-delay-history` to time an idle engine with a populated echo tail. Effects remain outside the polyphonic voice pool and master volume remains after the effects graph.
 
 ## Stereo examples
 

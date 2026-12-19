@@ -13,7 +13,10 @@ use std::time::Instant;
 
 use rtrb::{Consumer, Producer, RingBuffer};
 
-use crate::{Engine, graph::OutputStatistics};
+use crate::{
+    Engine,
+    graph::{MasterOutput, OutputStatistics},
+};
 
 pub const COMMAND_CAPACITY: usize = 256;
 pub const OBSERVATION_CAPACITY: usize = 32;
@@ -218,6 +221,7 @@ pub struct RealtimeAudio {
     observed_panic_generation: u64,
     active_instrument: usize,
     master_gain: f32,
+    master_output: MasterOutput,
     crossfade_from: Option<usize>,
     crossfade_remaining: usize,
     panic_fade_remaining: usize,
@@ -255,6 +259,7 @@ pub fn realtime_channel(
     }
     let observation_interval_frames =
         (engines[initial_instrument].sample_rate() * OBSERVATION_INTERVAL_SECONDS).ceil() as u64;
+    let master_output = MasterOutput::new(sample_rate, initial_master_gain)?;
     let (command_tx, command_rx) = RingBuffer::new(COMMAND_CAPACITY);
     let (observation_tx, observation_rx) = RingBuffer::new(OBSERVATION_CAPACITY);
     let (timing_tx, timing_rx) = RingBuffer::new(TIMING_CAPACITY);
@@ -289,6 +294,7 @@ pub fn realtime_channel(
         observed_panic_generation: 0,
         active_instrument: initial_instrument,
         master_gain: initial_master_gain,
+        master_output,
         crossfade_from: None,
         crossfade_remaining: 0,
         panic_fade_remaining: 0,
@@ -313,7 +319,6 @@ impl RealtimeAudio {
         self.observe_panic_request();
         let callback_frames = output.len() as u32 / 2;
         self.consume_commands(callback_started_ns, callback_frames);
-        self.apply_master_gain_target();
         let mut written_frames = 0;
         let total_frames = output.len() / 2;
         while written_frames < total_frames {
@@ -332,10 +337,10 @@ impl RealtimeAudio {
             if let Some(old_index) = self.crossfade_from {
                 let mut old = [0.0_f32; MAX_RENDER_CHUNK_FRAMES * 2];
                 if self.engines[old_index]
-                    .render(&mut old[..count * 2])
+                    .render_pre_master(&mut old[..count * 2])
                     .is_err()
                     || self.engines[self.active_instrument]
-                        .render(&mut output[sample_start..sample_end])
+                        .render_pre_master(&mut output[sample_start..sample_end])
                         .is_err()
                 {
                     output[sample_start..sample_end].fill(0.0);
@@ -360,7 +365,7 @@ impl RealtimeAudio {
                     self.crossfade_from = None;
                 }
             } else if self.engines[self.active_instrument]
-                .render(&mut output[sample_start..sample_end])
+                .render_pre_master(&mut output[sample_start..sample_end])
                 .is_err()
             {
                 output[sample_start..sample_end].fill(0.0);
@@ -383,6 +388,13 @@ impl RealtimeAudio {
             }
             written_frames += count;
         }
+        // One master stage follows instrument rendering and the stereo crossfade.
+        let target = f32::from_bits(self.master_gain_target.load(Ordering::Acquire));
+        if target.is_finite() && (0.0..=1.0).contains(&target) {
+            self.master_gain = target;
+            let _ = self.master_output.set_gain(target);
+        }
+        self.master_output.process(output);
         let mut square_sum = 0.0_f64;
         self.callback_peak = 0.0;
         for sample in output.iter().copied().filter(|sample| sample.is_finite()) {
@@ -406,7 +418,8 @@ impl RealtimeAudio {
     }
 
     pub fn output_statistics(&self) -> OutputStatistics {
-        self.engines[self.active_instrument].output_statistics()
+        self.master_output
+            .statistics(self.engines[self.active_instrument].output_statistics())
     }
 
     fn monotonic_ns(&self) -> u64 {
@@ -419,16 +432,6 @@ impl RealtimeAudio {
 
     pub fn timing_drops(&self) -> u64 {
         self.timing_drops.load(Ordering::Relaxed)
-    }
-
-    fn apply_master_gain_target(&mut self) {
-        let target = f32::from_bits(self.master_gain_target.load(Ordering::Acquire));
-        if target.is_finite() && (0.0..=1.0).contains(&target) && target != self.master_gain {
-            self.master_gain = target;
-            for engine in &mut self.engines {
-                let _ = engine.set_master_gain(target);
-            }
-        }
     }
 
     fn observe_panic_request(&mut self) {
@@ -526,7 +529,6 @@ impl RealtimeAudio {
                         let old_index = self.active_instrument;
                         self.engines[old_index].panic();
                         self.engines[new_index].panic_immediate();
-                        let _ = self.engines[new_index].set_master_gain(self.master_gain);
                         self.active_instrument = new_index;
                         self.crossfade_from = Some(old_index);
                         self.crossfade_remaining = MAX_CROSSFADE_FRAMES;
@@ -588,7 +590,7 @@ impl RealtimeAudio {
             instrument_index: self.active_instrument as u8,
             active_voices: engine.active_voices().min(u8::MAX as usize) as u8,
             held_voices: engine.held_voices().min(u8::MAX as usize) as u8,
-            master_gain: engine.master_gain(),
+            master_gain: self.master_output.gain(),
             callback_peak: self.callback_peak,
             callback_rms: self.callback_rms,
             statistics: engine.output_statistics(),
@@ -783,6 +785,7 @@ mod tests {
                     observed_panic_generation: 0,
                     active_instrument: 0,
                     master_gain: 0.7,
+                    master_output: MasterOutput::new(48_000.0, 0.7).unwrap(),
                     crossfade_from: None,
                     crossfade_remaining: 0,
                     panic_fade_remaining: 0,

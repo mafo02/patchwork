@@ -67,9 +67,9 @@ Each musical milestone should include reproducible demonstrations alongside auto
 
 The original Zig implementation completed M0 and M1 and is preserved under the Git tag `zig-m1`.
 
-M1.R established the Rust musical engine foundation. M2.1 established typed modular instrument graphs, and M2.2 added subtractive synthesis and musical character. M2.3 introduced focused instrument audition; M2.4 completed both playable keyboard rows, accessible performance controls, live timing diagnostics and repeatable responsiveness reports. M2.5 adds per-voice modulation sources, typed control composition and five evolving reference instruments.
+M1.R established the Rust musical engine foundation. M2.1 established typed modular instrument graphs, and M2.2 added subtractive synthesis and musical character. M2.3 introduced focused instrument audition; M2.4 completed both playable keyboard rows, accessible performance controls, live timing diagnostics and repeatable responsiveness reports. M2.5 added per-voice modulation sources, typed control composition and five evolving reference instruments.
 
-The original specifications and DSP notebook remain historical engineering records.
+The original specifications and DSP notebook remain historical engineering records. M2.6 adds programmatic atomic instrument definitions, a stereo effects graph after voice summation, shared free-running movement, parallel stereo routing and a separate final master stage. Velvet Circuit Stereo and Tremor Stereo reuse their existing voice graphs.
 
 Build prerequisites are Rust 1.100.1 (pinned in `rust-toolchain.toml`), Cargo, `make`, and macOS command line tools required by CPAL. Cargo.lock pins resolved dependency versions.
 
@@ -84,9 +84,9 @@ make spectral
 make stress
 ```
 
-The CLI supports `patchwork play --note A4 --wave saw --volume 0.8`, chords, graph selection and demonstrations. Run `patchwork audition` for keyboard performance and use the arrow keys to select any reference instrument, including Velvet Circuit II, SID Ghost, Glass Tide, Signal Drift and Tremor. Try `patchwork play --demo evolving-pad` or render the fixed-seed `random-steps` demonstration with `patchwork render --demo random-steps --output random-steps.wav`. Other new examples are `modulation-tour`, `delayed-vibrato`, `pulse-width-sweep` and `rhythmic-modulation`. A version-1 preset is selected with `--preset soft-sine`; the starting octave and volume use `--octave 1 --volume 0.7`. The two chromatic rows are `Z S X D C V G B H N J M ,` and `Q 2 W 3 E R 5 T 6 Y 7 U I`. Arrows select instruments and octaves; Tab cycles available modes; Space toggles Timed/Latch; F5–F8 adjust gate and volume; Esc panics and Ctrl-Q quits. `--buffer-frames 64|128|256|512` requests a fixed callback size, and `--diagnostics` prints live timing at exit. `patchwork bench-response` provides six paced workloads with human and JSON reports; timed workloads run for 60 seconds by default (`--seconds` sets 60–3,600 seconds). These simulations are not physical latency measurements. See [the audition guide](docs/user/audition.md), [M2.5 modulation and measurements](docs/dsp/rust-m2.5.md), [M2.4 responsiveness results](docs/dsp/rust-m2.4.md), [M2.3 audition design and acceptance notes](docs/milestones/M2.3.md), [M2.2 DSP and calibration notes](docs/dsp/m2.2.md), [M2.1 graph notes](docs/dsp/modular-graph.md) and [M1.R DSP notes](docs/dsp/rust-m1r.md).
+The CLI supports `patchwork play --note A4 --wave saw --volume 0.8`, chords, graph selection and demonstrations. Run `patchwork audition` for keyboard performance and use the arrow keys to select any reference instrument, including Velvet Circuit II, SID Ghost, Glass Tide, Signal Drift, Tremor, Velvet Circuit Stereo and Tremor Stereo. Try `patchwork play --demo evolving-pad` or render the fixed-seed `random-steps` demonstration with `patchwork render --demo random-steps --output random-steps.wav`. Stereo examples are `patchwork play --demo stereo-motion`, `patchwork render --demo stereo-motion --output stereo-motion.wav` and `patchwork render --demo parallel-effects --output parallel-effects.wav`. Other examples include `modulation-tour`, `delayed-vibrato`, `pulse-width-sweep` and `rhythmic-modulation`. A version-1 preset is selected with `--preset soft-sine`; the starting octave and volume use `--octave 1 --volume 0.7`. The two chromatic rows are `Z S X D C V G B H N J M ,` and `Q 2 W 3 E R 5 T 6 Y 7 U I`. Arrows select instruments and octaves; Tab cycles available modes; Space toggles Timed/Latch; F5–F8 adjust gate and volume; Esc panics and Ctrl-Q quits. `--buffer-frames 64|128|256|512` requests a fixed callback size, and `--diagnostics` prints live timing at exit. `patchwork bench-response` provides six paced workloads with human and JSON reports; timed workloads run for 60 seconds by default (`--seconds` sets 60–3,600 seconds). These simulations are not physical latency measurements. See [the audition guide](docs/user/audition.md), [M2.6 stereo graph DSP and performance notes](docs/dsp/rust-m2.6.md), [M2.5 modulation and measurements](docs/dsp/rust-m2.5.md), [M2.4 responsiveness results](docs/dsp/rust-m2.4.md), [M2.3 audition design and acceptance notes](docs/milestones/M2.3.md), [M2.2 DSP and calibration notes](docs/dsp/m2.2.md), [M2.1 graph notes](docs/dsp/modular-graph.md) and [M1.R DSP notes](docs/dsp/rust-m1r.md).
 
-The library exposes typed graph definitions, deterministic compilation, preallocated polyphonic execution, validated presets, timed note events and block rendering without audio device or filesystem dependencies. Master volume is normalized from 0 to 1, with 1.0 as unity. Live output uses CPAL; start at a comfortable system level. The ten-minute `make stress` workload requires a physical CoreAudio device. Physical audio acceptance remains subject to device availability.
+The library exposes typed voice/stereo graph definitions, deterministic compilation, independent prepared instrument instances, preallocated polyphonic execution, a pre-master stereo render boundary, validated presets, timed note events and block rendering without audio device or filesystem dependencies. The engine-wide `MasterOutput` applies volume once; volume is normalized from 0 to 1, with 1.0 as unity. Live output uses CPAL; start at a comfortable system level. The ten-minute `make stress` workload requires a physical CoreAudio device. Physical audio acceptance remains subject to device availability.
 
 ## Roadmap
 
@@ -100,15 +100,18 @@ The library exposes typed graph definitions, deterministic compilation, prealloc
 | M2.3 | Interactive instrument audition |
 | M2.4 | Performance responsiveness and playability |
 | M2.5 | Modulation and evolving sounds |
-| M2.6 | Declarative instrument definitions |
-| M2.7 | Musical reference instrument collection |
-| M3 | Compound instruments and musical systems |
+| M2.6 | Instrument-level stereo effects architecture |
+| M2.7 | Time-domain effects (delay, chorus) |
+| M2.8 | Reverb and spatial processing |
+| M2.9 | Dynamics and tonal processing |
+| M3.0 | Named instrument composition |
+| M3.1 | Declarative instrument definitions |
 | M4 | Terminal workspace |
 | M5 | Tracker and pattern sequencing |
 | M6 | Song arrangement, mixer and routing |
 | M7 | Generative composition and cross-track interactions |
 
-The roadmap is provisional. Each milestone receives a separate implementation specification.
+Reference instruments are delivered incrementally with musical milestones; the former standalone collection milestone is replaced. Later M3.x work may add internal sequencers and further compound systems. The roadmap is provisional. Each milestone receives a separate implementation specification.
 
 ## Documentation
 
@@ -118,6 +121,7 @@ The roadmap is provisional. Each milestone receives a separate implementation sp
 - [Audition user guide](docs/user/audition.md)
 - [M2.4 responsiveness and DSP notes](docs/dsp/rust-m2.4.md)
 - [M2.5 modulation and performance notes](docs/dsp/rust-m2.5.md)
+- [M2.6 stereo graph DSP and performance notes](docs/dsp/rust-m2.6.md)
 - [LFO implementation notes](docs/dsp/lfo.md)
 - [Modulation modules and units](docs/dsp/modulation.md)
 - [Musical responsiveness architecture](docs/architecture/musical-responsiveness.md)

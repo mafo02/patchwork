@@ -6,7 +6,7 @@ Start the live keyboard audition with:
 cargo run --release -- audition
 ```
 
-Use `--instrument velvet-circuit-ii`, `--preset soft-sine`, `--octave 1` or `--volume 0.7` to choose an instrument, compatible preset, starting octave or master level. Arrow-key selection includes the five M2.5 instruments: Velvet Circuit II, SID Ghost, Glass Tide, Signal Drift and Tremor. Their modulation runs from each voice's sample clock while the UI is idle; there is no modulation editing screen.
+Use `--instrument velvet-circuit-stereo`, `--preset soft-sine`, `--octave 1` or `--volume 0.7` to choose an instrument, compatible preset, starting octave or master level. Arrow-key selection includes the five M2.5 instruments and the M2.6 variants Velvet Circuit Stereo and Tremor Stereo. The stereo variants use a shared instrument LFO after voice summation, so all notes move together. There is no modulation editing screen.
 
 ## Play notes
 
@@ -25,7 +25,7 @@ The lower row starts at C in the selected octave; the upper row starts at the sa
 | Left / Right | Lower / raise octave |
 | Tab | Cycle available performance modes |
 | Space | Toggle Timed and Latch |
-| Esc | Panic and release sounding notes |
+| Esc | Panic: fade, release and clear voices/effect state |
 | Ctrl-Q | Quit |
 | F1 | Toggle control help |
 | F5 / F6 | Shorter / longer gate |
@@ -46,6 +46,20 @@ cargo run --release -- audition --buffer-frames 128 --diagnostics
 ```
 
 Allowed sizes are 64, 128, 256 and 512 frames. If the device cannot accept the request, stream creation reports the error. The interface shows the requested buffer and actual callback frame minimum, average and maximum. `--diagnostics` prints callback counts, audio errors and command latency percentiles after quitting.
+
+Normal note release lets the instrument effects graph continue processing silent input. Switching instruments fades over 128 frames, then clears the old instrument. Esc performs a hard panic: it fades the active output and clears voices plus instrument effect state so residual state cannot return.
+
+## Stereo examples
+
+```sh
+cargo run --release -- play --demo stereo-motion
+cargo run --release -- render --demo stereo-motion --output stereo-motion.wav
+cargo run --release -- render --demo parallel-effects --output parallel-effects.wav
+cargo run --release -- audition --instrument velvet-circuit-stereo --buffer-frames 128 --diagnostics
+cargo run --release -- audition --instrument tremor-stereo --buffer-frames 128 --diagnostics
+```
+
+The first example exposes slow shared balance movement; the second uses a dry/processed parallel mix. Use headphones or stereo monitors to hear the movement. Master volume and final output protection are applied after an instrument switch crossfade.
 
 The CLI also provides reproducible paced callback workloads:
 

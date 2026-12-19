@@ -6,7 +6,7 @@ use std::{
 
 use clap::ValueEnum;
 use patchwork::{
-    Engine, Preset,
+    Preset,
     audition::{
         COMMAND_CAPACITY, CommandOutcome, CommandTiming, RealtimeCommandKind, realtime_channel,
     },
@@ -154,6 +154,7 @@ pub struct QueueReport {
 pub struct AudioReport {
     pub output_peak: f32,
     pub output_rms: f32,
+    pub post_effects_pre_master_peak: f32,
     pub clipping_samples: u64,
     pub nonfinite_samples: u64,
     pub active_voices_at_end: usize,
@@ -232,11 +233,15 @@ pub fn run_response_benchmark(
     let mut engines = Vec::with_capacity(graph_definitions.len());
     let names: Vec<_> = graph_definitions.iter().map(|(name, _)| *name).collect();
     for (_, definition) in graph_definitions {
-        let compiled = definition.compile().map_err(|error| error.to_string())?;
-        engines.push(
-            Engine::from_graph(RESPONSE_SAMPLE_RATE as f32, compiled, 0.7)
-                .map_err(|error| error.to_string())?,
-        );
+        let id = names.last().copied().unwrap_or("");
+        let prepared = patchwork::graph::InstrumentDefinition {
+            id: id.to_string(),
+            voice_graph: definition,
+            effects_graph: patchwork::graph::stereo_effect_graph(id),
+        }
+        .prepare(RESPONSE_SAMPLE_RATE as f32)?;
+        let engine = prepared.instantiate(RESPONSE_SAMPLE_RATE as f32, 0.7)?;
+        engines.push(engine);
     }
     let (mut client, mut audio) = realtime_channel(engines, selected, 0.7)?;
     let mut output = vec![0.0_f32; simulated_frames as usize * 2];
@@ -357,6 +362,7 @@ pub fn run_response_benchmark(
     let audio_report = AudioReport {
         output_peak: stats.peak,
         output_rms: stats.rms,
+        post_effects_pre_master_peak: stats.post_effects_peak,
         clipping_samples: stats.clipping_samples,
         nonfinite_samples: stats.nonfinite_samples,
         active_voices_at_end: audio.active_voices(),
@@ -599,6 +605,7 @@ fn saturation_report(
         AudioReport {
             output_peak: stats.peak,
             output_rms: stats.rms,
+            post_effects_pre_master_peak: stats.post_effects_peak,
             clipping_samples: stats.clipping_samples,
             nonfinite_samples: stats.nonfinite_samples,
             active_voices_at_end: audio.active_voices(),

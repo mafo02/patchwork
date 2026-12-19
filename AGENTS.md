@@ -81,6 +81,8 @@ Audio callbacks must not:
 - Wait for another thread.
 - Perform unbounded work.
 
+Polyphonic voice state and the optional instrument-level stereo graph have independent lifecycles. The effects graph processes one frame after voice summation, including silent frames, and owns its modulation state. Instrument output stays pre-master; apply smoothed master gain and the final output ceiling once after any audition crossfade. Ordinary note release preserves instrument processing; hard panic may clear effects state after its bounded fade.
+
 Prepare buffers, queues and rendering state outside the callback.
 
 Use bounded nonblocking communication.

@@ -43,6 +43,7 @@ struct CallbackMetrics {
     errors: AtomicU64,
     output_peak: AtomicU32,
     pre_protection_peak: AtomicU32,
+    post_effects_peak: AtomicU32,
     instrument_output_peak: AtomicU32,
     polyphonic_peak: AtomicU32,
     voice_graph_peak: AtomicU32,
@@ -61,7 +62,7 @@ fn dbfs(amplitude: f32) -> f32 {
 }
 fn print_output_statistics(label: &str, stats: patchwork::graph::OutputStatistics) {
     println!(
-        "{label}: samples={} peak={:.5} ({:.2} dBFS) RMS={:.5} ({:.2} dBFS) voice_peak={:.5} instrument_voice_peak={:.5} polyphonic_peak={:.5} pre_protection_peak={:.5} clipped_samples={} nonfinite_samples={}",
+        "{label}: samples={} peak={:.5} ({:.2} dBFS) RMS={:.5} ({:.2} dBFS) voice_peak={:.5} instrument_voice_peak={:.5} polyphonic_peak={:.5} post_effects_pre_master_peak={:.5} pre_protection_peak={:.5} clipped_samples={} nonfinite_samples={}",
         stats.samples,
         stats.peak,
         stats.peak_dbfs,
@@ -70,6 +71,7 @@ fn print_output_statistics(label: &str, stats: patchwork::graph::OutputStatistic
         stats.voice_graph_peak,
         stats.instrument_output_peak,
         stats.polyphonic_peak,
+        stats.post_effects_peak,
         stats.pre_protection_peak,
         stats.clipping_samples,
         stats.nonfinite_samples
@@ -87,6 +89,7 @@ impl CallbackMetrics {
             errors: AtomicU64::new(0),
             output_peak: AtomicU32::new(0),
             pre_protection_peak: AtomicU32::new(0),
+            post_effects_peak: AtomicU32::new(0),
             instrument_output_peak: AtomicU32::new(0),
             polyphonic_peak: AtomicU32::new(0),
             voice_graph_peak: AtomicU32::new(0),
@@ -139,6 +142,8 @@ impl CallbackMetrics {
         let stats = engine.output_statistics();
         self.pre_protection_peak
             .store(stats.pre_protection_peak.to_bits(), Ordering::Relaxed);
+        self.post_effects_peak
+            .store(stats.post_effects_peak.to_bits(), Ordering::Relaxed);
         self.instrument_output_peak
             .store(stats.instrument_output_peak.to_bits(), Ordering::Relaxed);
         self.polyphonic_peak
@@ -221,6 +226,8 @@ enum Command {
     Bench {
         #[arg(long, default_value = "baseline")]
         instrument: String,
+        #[arg(long, default_value_t = 32)]
+        voices: u8,
     },
     Spectral,
     Stress {
@@ -278,6 +285,8 @@ fn make_engine(
         && matches!(instrument, "baseline" | "velvet-circuit-ii");
     let instrument = if instrument == "baseline" {
         match demo_name {
+            Some("stereo-motion") => "velvet-circuit-stereo",
+            Some("parallel-effects") => "tremor-stereo",
             Some("modulation-tour" | "evolving-pad") => "velvet-circuit-ii",
             Some("delayed-vibrato" | "pulse-width-sweep") => "sid-ghost",
             Some("random-steps") => "signal-drift",
@@ -304,8 +313,14 @@ fn make_engine(
             .ok_or_else(|| format!("unknown instrument {instrument}; see `instruments list`"))?
             .1
     };
-    let compiled = graph.compile().map_err(|e| e.to_string())?;
-    Engine::from_graph(sr as f32, compiled, volume)
+    let definition = patchwork::graph::InstrumentDefinition {
+        id: instrument.to_string(),
+        voice_graph: graph,
+        effects_graph: patchwork::graph::stereo_effect_graph(instrument),
+    };
+    definition
+        .prepare(sr as f32)?
+        .instantiate(sr as f32, volume)
 }
 fn schedule_demo_parameters(
     engine: &mut Engine,
@@ -664,7 +679,9 @@ fn demo(name: &str, sr: u32) -> Result<(Vec<NoteEvent>, f32), String> {
             velocity: 0.9,
             gate_frames: beat * 3 / 2,
         }).collect(),
-        _ => return Err("demos: oscillator-tour, arpeggio, polyphony, graph-comparison, detuning, sub-oscillator, parameter-movement, filter-tour, cutoff-sweep, cutoff-sweep-resonant, bass-phrase, pad-progression, resonant-lead, noise-percussion, modulation-tour, delayed-vibrato, pulse-width-sweep, evolving-pad, random-steps, rhythmic-modulation".into()),
+        "stereo-motion" => [60,64,67,72,67,64].iter().enumerate().map(|(i,&note)|NoteEvent{sample:i as u64*sr as u64*2,note,on:true,velocity:0.72,gate_frames:sr as u64*3/2}).collect(),
+        "parallel-effects" => [48,55,60,64].iter().enumerate().map(|(i,&note)|NoteEvent{sample:i as u64*sr as u64*2,note,on:true,velocity:0.72,gate_frames:sr as u64*3/2}).collect(),
+        _ => return Err("demos: oscillator-tour, arpeggio, polyphony, graph-comparison, detuning, sub-oscillator, parameter-movement, filter-tour, cutoff-sweep, cutoff-sweep-resonant, bass-phrase, pad-progression, resonant-lead, noise-percussion, modulation-tour, delayed-vibrato, pulse-width-sweep, evolving-pad, random-steps, rhythmic-modulation, stereo-motion, parallel-effects".into()),
     };
     Ok((
         events,
@@ -682,6 +699,7 @@ fn demo(name: &str, sr: u32) -> Result<(Vec<NoteEvent>, f32), String> {
             "pulse-width-sweep" => 9.0,
             "evolving-pad" => 19.0,
             "rhythmic-modulation" => 9.0,
+            "stereo-motion" | "parallel-effects" => 14.0,
             _ => 8.,
         },
     ))
@@ -875,13 +893,14 @@ fn play(
         metrics.errors.load(Ordering::Relaxed)
     );
     println!(
-        "Output: volume={volume:.3} peak={:.5} ({:.2} dBFS) RMS={rms:.5} ({:.2} dBFS) voice_peak={:.5} instrument_voice_peak={:.5} polyphonic_peak={:.5} pre_protection_peak={:.5} clipped_samples={} nonfinite_samples={}",
+        "Output: volume={volume:.3} peak={:.5} ({:.2} dBFS) RMS={rms:.5} ({:.2} dBFS) voice_peak={:.5} instrument_voice_peak={:.5} polyphonic_peak={:.5} post_effects_pre_master_peak={:.5} pre_protection_peak={:.5} clipped_samples={} nonfinite_samples={}",
         f32::from_bits(metrics.output_peak.load(Ordering::Relaxed)),
         dbfs(f32::from_bits(metrics.output_peak.load(Ordering::Relaxed))),
         dbfs(rms),
         f32::from_bits(metrics.voice_graph_peak.load(Ordering::Relaxed)),
         f32::from_bits(metrics.instrument_output_peak.load(Ordering::Relaxed)),
         f32::from_bits(metrics.polyphonic_peak.load(Ordering::Relaxed)),
+        f32::from_bits(metrics.post_effects_peak.load(Ordering::Relaxed)),
         f32::from_bits(metrics.pre_protection_peak.load(Ordering::Relaxed)),
         metrics.clipping_samples.load(Ordering::Relaxed),
         metrics.nonfinite_samples.load(Ordering::Relaxed),
@@ -892,7 +911,7 @@ fn run() -> Result<(), String> {
     match Cli::parse().cmd {
         Command::Demos => {
             println!(
-                "oscillator-tour\narpeggio\npolyphony\ngraph-comparison\ndetuning\nsub-oscillator\nparameter-movement\nfilter-tour\ncutoff-sweep\ncutoff-sweep-resonant\nbass-phrase\npad-progression\nresonant-lead\nnoise-percussion\nmodulation-tour\ndelayed-vibrato\npulse-width-sweep\nevolving-pad\nrandom-steps\nrhythmic-modulation"
+                "oscillator-tour\narpeggio\npolyphony\ngraph-comparison\ndetuning\nsub-oscillator\nparameter-movement\nfilter-tour\ncutoff-sweep\ncutoff-sweep-resonant\nbass-phrase\npad-progression\nresonant-lead\nnoise-percussion\nmodulation-tour\ndelayed-vibrato\npulse-width-sweep\nevolving-pad\nrandom-steps\nrhythmic-modulation\nstereo-motion\nparallel-effects"
             );
             Ok(())
         }
@@ -958,6 +977,33 @@ fn run() -> Result<(), String> {
                 compiled.memory_per_voice(),
                 compiled.memory_per_voice() * 32
             );
+            if let Some(effects) = patchwork::graph::stereo_effect_graph(&name) {
+                let effects = effects.compile(48_000.0).map_err(|e| e.to_string())?;
+                println!(
+                    "stereo effects graph: {} modules; state: {} bytes",
+                    effects.module_count(),
+                    effects.memory_bytes()
+                );
+                for module in effects.modules() {
+                    println!("  {}: {:?}", module.id, module.kind);
+                }
+                println!("typed routes:");
+                for route in effects.connections() {
+                    println!(
+                        "  {}.out -> {}.in{} ({:?})",
+                        route.from,
+                        route.to,
+                        route.input,
+                        effects.connection_type(route)
+                    );
+                }
+                println!(
+                    "execution order: {}",
+                    effects.execution_order().join(" -> ")
+                );
+            } else {
+                println!("stereo effects graph: none (direct stereo pass-through)");
+            }
             Ok(())
         }
         Command::Render {
@@ -1103,12 +1149,15 @@ fn run() -> Result<(), String> {
             );
             Ok(())
         }
-        Command::Bench { instrument } => {
+        Command::Bench { instrument, voices } => {
+            if voices as usize > patchwork::VOICES {
+                return Err("bench voices must be in 0..=32".into());
+            }
             let p = Preset {
                 gain: 0.16,
                 ..Preset::default()
             };
-            let definition = if instrument == "filter-sweep" {
+            let graph = if instrument == "filter-sweep" {
                 cutoff_sweep_graph(&p, 0.8)
             } else {
                 reference_instruments(&p)
@@ -1117,15 +1166,20 @@ fn run() -> Result<(), String> {
                     .ok_or_else(|| format!("unknown instrument {instrument}"))?
                     .1
             };
+            let definition = patchwork::graph::InstrumentDefinition {
+                id: instrument.clone(),
+                voice_graph: graph,
+                effects_graph: patchwork::graph::stereo_effect_graph(&instrument),
+            };
             let compile_start = Instant::now();
-            let compiled = definition.compile().map_err(|e| e.to_string())?;
+            let prepared = definition.prepare(48_000.0)?;
             let compile_time = compile_start.elapsed().as_secs_f64();
-            let modules = compiled.modules().len();
-            let memory = compiled.memory_per_voice() * 32;
+            let memory = prepared.voice_memory_bytes();
+            let effects_memory = prepared.effects_memory_bytes();
             let prepare_start = Instant::now();
-            let mut e = Engine::from_graph(48000., compiled, 1.0)?;
+            let mut e = prepared.instantiate(48000., 1.0)?;
             let prepare_time = prepare_start.elapsed().as_secs_f64();
-            for n in 36..68 {
+            for n in 36..36 + voices {
                 e.note_on(n, None)?
             }
             let mut b = vec![0.; 512];
@@ -1135,10 +1189,27 @@ fn run() -> Result<(), String> {
             }
             let t = start.elapsed().as_secs_f64();
             let lookup_memory = e.filter_lookup_memory_bytes();
+            let frames = 48000 * 10;
+            let mut audition_bank_memory = 0usize;
+            for (id, voice_graph) in reference_instruments(&p) {
+                let prepared = patchwork::graph::InstrumentDefinition {
+                    id: id.into(),
+                    voice_graph,
+                    effects_graph: patchwork::graph::stereo_effect_graph(id),
+                }
+                .prepare(48_000.0)?;
+                let instance = prepared.instantiate(48_000.0, 0.7)?;
+                audition_bank_memory += instance.graph_memory_per_voice() * patchwork::VOICES
+                    + instance.filter_lookup_memory_bytes()
+                    + instance.stereo_effect_memory_bytes();
+            }
+            // RealtimeAudio uses two fixed 256-frame stack buffers during a switch.
+            audition_bank_memory += 2 * 256 * 2 * std::mem::size_of::<f32>();
             print_output_statistics("Benchmark output", e.output_statistics());
             println!(
-                "instrument={instrument} modules/voice={modules} graph_state_32voices={memory}B cutoff_lookup={lookup_memory}B prepared_graph_state_plus_lookup={}B compile={compile_time:.6}s prepare={prepare_time:.6}s render_10s={t:.6}s throughput={:.2}x",
-                memory + lookup_memory,
+                "instrument={instrument} voices={voices} frames={frames} block_frames=256 voice_state={memory}B effects_state={effects_memory}B cutoff_lookup={lookup_memory}B prepared_state_total={}B audition_bank_runtime_dsp_and_scratch={}B compile={compile_time:.6}s prepare={prepare_time:.6}s render_10s={t:.6}s throughput={:.2}x",
+                memory + effects_memory + lookup_memory,
+                audition_bank_memory,
                 10. / t
             );
             Ok(())

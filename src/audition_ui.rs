@@ -19,7 +19,7 @@ use crossterm::{
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
 use patchwork::{
-    Engine, Preset,
+    Preset,
     audition::{AuditionAction, AuditionState, PerformanceMode, realtime_channel},
     graph::reference_instruments,
 };
@@ -208,11 +208,15 @@ pub fn run_audition(
         } else if preset_label.is_none() && name == "velvet-circuit" {
             selected = names.len();
         }
-        let compiled = graph.compile().map_err(|error| error.to_string())?;
-        engines.push(
-            Engine::from_graph(sample_rate as f32, compiled, volume)
-                .map_err(|error| error.to_string())?,
-        );
+        let definition = patchwork::graph::InstrumentDefinition {
+            id: name.to_string(),
+            voice_graph: graph,
+            effects_graph: patchwork::graph::stereo_effect_graph(name),
+        };
+        let engine = definition
+            .prepare(sample_rate as f32)?
+            .instantiate(sample_rate as f32, volume)?;
+        engines.push(engine);
         names.push(label);
     }
     let (mut client, audio) = realtime_channel(engines, selected, volume)?;

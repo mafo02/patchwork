@@ -32,6 +32,10 @@ test:
 	cargo run --release -- render --demo random-steps --output /tmp/patchwork-random-steps-b.wav
 	cmp /tmp/patchwork-random-steps-a.wav /tmp/patchwork-random-steps-b.wav
 	cargo run --release -- render --demo rhythmic-modulation --output /tmp/patchwork-rhythmic-modulation.wav
+	cargo run --release -- render --demo stereo-motion --output /tmp/patchwork-stereo-motion-a.wav
+	cargo run --release -- render --demo stereo-motion --output /tmp/patchwork-stereo-motion-b.wav
+	cmp /tmp/patchwork-stereo-motion-a.wav /tmp/patchwork-stereo-motion-b.wav
+	cargo run --release -- render --demo parallel-effects --output /tmp/patchwork-parallel-effects.wav
 	cargo run --release -- render --note A4 --volume 0.8 --output /tmp/patchwork-volume-override.wav
 	cargo run --release -- analyze --instrument foundation --note A4 --wave saw
 	cargo run --release -- presets validate soft-sine
@@ -59,9 +63,15 @@ bench:
 	cargo run --release -- bench --instrument glass-tide
 	cargo run --release -- bench --instrument signal-drift
 	cargo run --release -- bench --instrument tremor
+	cargo run --release -- bench --instrument velvet-circuit-stereo --voices 0
+	cargo run --release -- bench --instrument velvet-circuit-stereo --voices 4
+	cargo run --release -- bench --instrument velvet-circuit-stereo --voices 32
+	cargo run --release -- bench --instrument tremor-stereo --voices 0
+	cargo run --release -- bench --instrument tremor-stereo --voices 4
+	cargo run --release -- bench --instrument tremor-stereo --voices 32
 spectral:
 	cargo run --release -- spectral
 stress:
-	cargo run --release -- stress --instrument velvet-circuit-ii --seconds 600
+	cargo run --release -- stress --instrument velvet-circuit-stereo --seconds 600
 clean:
 	cargo clean

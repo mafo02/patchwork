@@ -1,6 +1,6 @@
 # Architecture
 
-Status: Core-first Rust engine with typed modular graph, subtractive synthesis, responsive audition and per-voice modulation, M2.5.
+Status: Core-first Rust engine with typed voice and instrument stereo graphs, responsive audition and independent instrument/master lifecycles, M2.6.
 
 ## 1. Architectural intent
 
@@ -41,7 +41,7 @@ Responsibilities include:
 - Typed graph compilation and execution.
 - Future transport and sequencing.
 
-The engine accepts validated definitions and events and renders audio into caller-provided buffers.
+The engine accepts validated definitions and events and renders audio into caller-provided buffers. Atomic instruments expose their stereo result before the engine-wide master output stage.
 
 The engine has no dependency on terminal rendering, audio device APIs or filesystem access.
 
@@ -125,13 +125,31 @@ Ports distinguish audio, control and musical events.
 
 The graph catalogue has seventeen module types: NoteInput, Oscillator, ADSR, Constant, Mixer, Amplifier, Output, Noise, Multimode Filter, Control Scale, Control Mixer, LFO, Random Control, Sample and Hold, Control Multiply, Control Curve and Pitch Ratio. The compiler validates module parameters, typed ports, connection direction, required inputs, voice lifecycle and resource limits. It resolves connections into an immutable execution plan with deterministic topological ordering and rejects cycles.
 
-Each of the 32 voices owns an independent, preallocated instance of the same compiled graph, including separate oscillator, noise, filter, envelope, LFO, random and sample-and-hold state. Execution is sample-by-sample in topological order, with module values stored in per-instance arrays. Module parameters can be updated at sample timestamps without rebuilding the graph. Note events target each voice's lifecycle ADSR; additional envelopes receive note events through their connections. Baseline presets and all twelve reference instruments use this executor. LFO phase uses the engine sample clock with retrigger, per-voice continuous or deterministic randomized policies; no modulation state is shared between voices.
+Each of the 32 voices owns an independent, preallocated instance of the same compiled graph, including separate oscillator, noise, filter, envelope, LFO, random and sample-and-hold state. Execution is sample-by-sample in topological order, with module values stored in per-instance arrays. Module parameters can be updated at sample timestamps without rebuilding the graph. Note events target each voice's lifecycle ADSR; additional envelopes receive note events through their connections. Baseline presets and all reference instruments use this executor. LFO phase uses the engine sample clock with retrigger, per-voice continuous or deterministic randomized policies; no modulation state is shared between voices.
 
 Control ports carry explicit units (`Hertz`, `Normalized`, `Bipolar`, `Unitless`, `Semitones`, `Cents` or `Quality`). Compiler validation checks multiplication dimensions, and pitch conversion turns cents/semitones into a unitless ratio before multiplication by note frequency. Nonlinear curves map normalized controls to declared ranges. Connected oscillator frequency/pulse-width and filter cutoff inputs are applied directly per sample so continuous modulation is not softened by static-parameter smoothing. Dynamic TPT filter cutoffs use a sample-rate-specific 8,193-point tangent lookup prepared before playback; unmodulated graph nodes do not allocate one. The table path is covered by numerical comparison against exact tangent evaluation.
 
 The compiled graph and engine are prepared before playback. The render path follows resolved module indices and preallocated storage; it does not parse names, allocate buffers, or walk the original connection list. Summed voices use calibrated instrument output gain without active-voice normalization; master gain follows the polyphonic sum. A final ceiling limiter reports clipping, while cumulative output statistics measure RMS, peak, internal and polyphonic levels. Filter parameters use a native TPT state-variable filter. Limits, gain calibration, DSP mathematics and resource costs are documented in [M2.1 graph notes](dsp/modular-graph.md) and [M2.2 DSP notes](dsp/m2.2.md).
 
 Compound modules, shared instrument execution, internal sequencers, cross-track routing, feedback and dynamic graph replacement remain future work. Graph serialization and editing are explicitly outside M2.1.
+
+## 4.1 Atomic instruments and stereo processing (M2.6)
+
+An `InstrumentDefinition` holds a stable catalogue identifier, one mono `GraphDef` for each polyphonic voice, and an optional `StereoGraphDef`. `prepare` validates and compiles both topologies into immutable indexed plans. Each `GraphEngine` instance owns its 32 voice states and a fresh optional stereo graph runtime. Definitions and plans contain no mutable playback state.
+
+Each sample frame sums the calibrated mono voices and duplicates the sum to left and right. One stereo effects graph then processes that stereo frame. It has independent state and ticks once per output frame even when all voices are idle; shared LFOs are free-running from phase zero on preparation/reset. The compiler resolves typed stereo and control connections before rendering, supports deterministic serial and parallel paths, and rejects fan-in without a mixer, type/unit mismatches, invalid modules, cycles and graph limits beyond 64 modules or 128 edges.
+
+The initial audio modules are stereo gain, center-unity balance and a two-to-four-input stereo mixer. Balance uses the linear law `L' = L * (1 - max(p, 0))`, `R' = R * (1 + min(p, 0))`; center preserves both channels at unity, while the endpoints mute the opposite channel. The law preserves centered legacy levels, with a loudness dip for correlated mono near the edges. Shared controls use the existing sample-clock LFO and explicit bipolar/unitless units.
+
+Instrument output is a pre-master stereo signal. `MasterOutput` applies smoothed user volume once, measures actual channel samples, replaces non-finite results and enforces the final ±0.95 ceiling. In audition, the old/new instrument pre-master outputs are crossfaded before this one master stage. The compatibility `Engine::render` API uses the same master processor for standalone/offline output. Hard panic clears instrument effects state after fade; ordinary note release continues to render the instrument graph through silence.
+
+### Composition principles
+
+**Composition over complexity.** Users should build compact instruments with clear synthesis and precise effects graphs, then combine named reusable instruments into richer musical systems. Composing instruments is distinct from connecting raw DSP modules in one large voice graph.
+
+Atomic and future composite instruments should eventually share playback, lifecycle and pre-master stereo contracts. A composite parent will render complete child instrument instances as opaque stereo units, mix them locally and own its own modulation/effects state. Reusing an immutable named definition must create an independent voice pool, notes, random/modulation state and effects state for every child. Parent note events and release/reset/panic must propagate to children while normal tails remain audible. Separate deterministic seed identities can intentionally produce identical streams, but never shared mutable random state. Each layer may later define gain, pan, transposition, tuning and explicitly scoped overrides. M2.6 implements only the atomic definition/instance distinction and unmastered stereo boundary; it does not implement composite execution, layer controls, recursive resolution or serialization.
+
+Future recursive preparation must reject direct and indirect cycles and bound definition depth, expanded instance count, voices, effect memory, scratch space and processing cost. Repeated references to the same named definition are valid when they create distinct instances: three 32-voice layers may therefore require 96 voices. Tracks, sends, cross-track events and musical interaction remain later work.
 
 ## 5. Runtime ownership
 
@@ -265,15 +283,20 @@ The terminal workspace must reuse the musical definitions and engine established
 - M2.3: Interactive instrument audition.
 - M2.4: Performance responsiveness and playability.
 - M2.5: Modulation and evolving sounds.
-- M2.6: Declarative instrument definitions.
-- M2.7: Musical reference instrument collection.
-- M3: Compound instruments and musical systems.
+- M2.6: Instrument-level stereo effects architecture.
+- M2.7: Time-domain effects (delay, chorus).
+- M2.8: Reverb and spatial processing.
+- M2.9: Dynamics and tonal processing.
+- M3.0: Named instrument composition.
+- M3.1: Declarative instrument definitions.
+- Later M3.x, if needed: Internal sequencers and further compound musical systems.
 - M4: Terminal workspace.
 - M5: Tracker and pattern sequencing.
 - M6: Song arrangement, mixer and routing.
+- Later M3.x, if needed: Internal sequencers and further compound musical systems.
 - M7: Generative composition and cross-track interactions.
 
-Later milestones require separate specifications.
+Reference instruments are delivered incrementally with musical milestones, replacing the former standalone collection milestone. Later milestones require separate specifications.
 
 ## 11. Historical implementation
 

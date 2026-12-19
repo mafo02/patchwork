@@ -1842,12 +1842,13 @@ pub fn reference_instruments(preset: &crate::Preset) -> Vec<(&'static str, Graph
         ],
         0.32,
     );
+    let tremor_stereo = tremor.clone();
     vec![
         ("baseline", baseline),
         ("twin", twin),
         ("foundation", foundation),
         ("deep-current", deep_current),
-        ("velvet-circuit", velvet_circuit),
+        ("velvet-circuit", velvet_circuit.clone()),
         ("acid-wire", acid_wire),
         ("dust", dust),
         ("velvet-circuit-ii", velvet_circuit_ii),
@@ -1855,7 +1856,145 @@ pub fn reference_instruments(preset: &crate::Preset) -> Vec<(&'static str, Graph
         ("glass-tide", glass_tide),
         ("signal-drift", signal_drift),
         ("tremor", tremor),
+        ("velvet-circuit-stereo", velvet_circuit.clone()),
+        ("tremor-stereo", tremor_stereo),
     ]
+}
+
+/// Shared stereo movement or parallel dry/processed graph used by atomic references.
+pub fn stereo_effect_graph(name: &str) -> Option<stereo::StereoGraphDef> {
+    use stereo::{
+        ControlUnit as U, StereoConnection as C, StereoGraphDef as G, StereoModule as M,
+        StereoModuleKind as K,
+    };
+    let c = |from: &str, to: &str, input| C {
+        from: from.into(),
+        to: to.into(),
+        input,
+    };
+    let modules = if name == "velvet-circuit-stereo" {
+        vec![
+            M {
+                id: "input".into(),
+                kind: K::Input,
+            },
+            M {
+                id: "motion".into(),
+                kind: K::Lfo {
+                    rate_hz: 0.11,
+                    waveform: crate::dsp::modulation::LfoWaveform::Sine,
+                    polarity: crate::dsp::modulation::LfoPolarity::Bipolar,
+                },
+            },
+            M {
+                id: "depth".into(),
+                kind: K::ControlScale {
+                    scale: 0.38,
+                    offset: 0.0,
+                    unit: U::Bipolar,
+                },
+            },
+            M {
+                id: "balance".into(),
+                kind: K::Balance { position: 0.0 },
+            },
+            M {
+                id: "output".into(),
+                kind: K::Output,
+            },
+        ]
+    } else if name == "tremor-stereo" {
+        vec![
+            M {
+                id: "input".into(),
+                kind: K::Input,
+            },
+            M {
+                id: "dry".into(),
+                kind: K::Gain { gain: 0.72 },
+            },
+            M {
+                id: "tremolo".into(),
+                kind: K::Lfo {
+                    rate_hz: 0.31,
+                    waveform: crate::dsp::modulation::LfoWaveform::Sine,
+                    polarity: crate::dsp::modulation::LfoPolarity::Unipolar,
+                },
+            },
+            M {
+                id: "wet-depth".into(),
+                kind: K::ControlScale {
+                    scale: 0.42,
+                    offset: 0.58,
+                    unit: U::Unitless,
+                },
+            },
+            M {
+                id: "wet".into(),
+                kind: K::Gain { gain: 0.55 },
+            },
+            M {
+                id: "pan".into(),
+                kind: K::Lfo {
+                    rate_hz: 0.17,
+                    waveform: crate::dsp::modulation::LfoWaveform::Triangle,
+                    polarity: crate::dsp::modulation::LfoPolarity::Bipolar,
+                },
+            },
+            M {
+                id: "pan-depth".into(),
+                kind: K::ControlScale {
+                    scale: 0.22,
+                    offset: 0.0,
+                    unit: U::Bipolar,
+                },
+            },
+            M {
+                id: "balance".into(),
+                kind: K::Balance { position: 0.0 },
+            },
+            M {
+                id: "mix".into(),
+                kind: K::Mixer {
+                    gains: vec![0.86, 0.82],
+                },
+            },
+            M {
+                id: "output".into(),
+                kind: K::Output,
+            },
+        ]
+    } else {
+        return None;
+    };
+    let connections = if name == "velvet-circuit-stereo" {
+        vec![
+            c("input", "balance", 0),
+            c("motion", "depth", 0),
+            c("depth", "balance", 1),
+            c("balance", "output", 0),
+        ]
+    } else {
+        vec![
+            c("input", "dry", 0),
+            c("input", "wet", 0),
+            c("tremolo", "wet-depth", 0),
+            c("wet-depth", "wet", 1),
+            c("wet", "balance", 0),
+            c("pan", "pan-depth", 0),
+            c("pan-depth", "balance", 1),
+            c("dry", "mix", 0),
+            c("balance", "mix", 1),
+            c("mix", "output", 0),
+        ]
+    };
+    let _ = U::Unitless;
+    Some(G {
+        modules,
+        connections,
+        input: "input".into(),
+        output: "output".into(),
+    })
 }
 
 /// Velvet Circuit II graph with a steady filter envelope for the educational modulation tour.
@@ -2651,20 +2790,16 @@ pub struct GraphEngine {
     voices: Vec<(VoiceSlot, GraphInstance)>,
     clock: u64,
     age: u64,
-    master_gain: f32,
-    master_gain_target: f32,
-    master_gain_step: f32,
-    peak: f32,
+    master_output: MasterOutput,
     voice_graph_peak: f32,
     instrument_output_peak: f32,
     polyphonic_peak: f32,
-    pre_protection_peak: f32,
-    sum_squares: f64,
-    samples: u64,
-    clipping_samples: u64,
     nonfinite_samples: u64,
     parameters: Vec<ScheduledParameter>,
     parameter_cursor: usize,
+    stereo_effects: Option<stereo::StereoGraphInstance>,
+    effects_nonfinite_seen: u64,
+    post_effects_peak: f32,
 }
 impl GraphEngine {
     pub fn from_graph(
@@ -2693,7 +2828,6 @@ impl GraphEngine {
                 GraphInstance::new(graph.clone(), voice_id as u64),
             ))
         }
-        let master_gain_step = 1.0 - (-1.0 / (sample_rate * MASTER_SMOOTHING_SECONDS)).exp();
         Ok(Self {
             sample_rate,
             graph,
@@ -2701,20 +2835,16 @@ impl GraphEngine {
             voices,
             clock: 0,
             age: 0,
-            master_gain,
-            master_gain_target: master_gain,
-            master_gain_step,
-            peak: 0.,
+            master_output: MasterOutput::new(sample_rate, master_gain)?,
             voice_graph_peak: 0.0,
             instrument_output_peak: 0.0,
             polyphonic_peak: 0.0,
-            pre_protection_peak: 0.0,
-            sum_squares: 0.0,
-            samples: 0,
-            clipping_samples: 0,
             nonfinite_samples: 0,
             parameters: Vec::with_capacity(MAX_PARAMETER_EVENTS),
             parameter_cursor: 0,
+            stereo_effects: None,
+            effects_nonfinite_seen: 0,
+            post_effects_peak: 0.0,
         })
     }
     pub fn new(sample_rate: f32, preset: crate::Preset) -> Result<Self, String> {
@@ -2743,13 +2873,15 @@ impl GraphEngine {
             .count()
     }
     pub fn peak(&self) -> f32 {
-        self.peak
+        self.master_output
+            .statistics(self.output_statistics_base())
+            .peak
     }
     pub fn master_gain(&self) -> f32 {
-        self.master_gain
+        self.master_output.gain()
     }
     pub fn master_gain_target(&self) -> f32 {
-        self.master_gain_target
+        self.master_output.gain_target()
     }
     pub fn instrument_gain(&self) -> f32 {
         self.graph.instrument_gain
@@ -2758,26 +2890,24 @@ impl GraphEngine {
         if !gain.is_finite() || !(0.0..=1.0).contains(&gain) {
             return Err("master volume must be finite and in 0..=1".into());
         }
-        self.master_gain_target = gain;
-        Ok(())
+        self.master_output.set_gain(gain)
     }
     pub fn output_statistics(&self) -> OutputStatistics {
-        let rms = if self.samples == 0 {
-            0.0
-        } else {
-            (self.sum_squares / self.samples as f64).sqrt() as f32
-        };
+        self.master_output.statistics(self.output_statistics_base())
+    }
+    fn output_statistics_base(&self) -> OutputStatistics {
         OutputStatistics {
-            samples: self.samples,
-            peak: self.peak,
-            peak_dbfs: dbfs(self.peak),
-            rms,
-            rms_dbfs: dbfs(rms),
-            pre_protection_peak: self.pre_protection_peak,
+            samples: 0,
+            peak: 0.0,
+            peak_dbfs: f32::NEG_INFINITY,
+            rms: 0.0,
+            rms_dbfs: f32::NEG_INFINITY,
+            pre_protection_peak: 0.0,
+            post_effects_peak: self.post_effects_peak,
             instrument_output_peak: self.instrument_output_peak,
             polyphonic_peak: self.polyphonic_peak,
             voice_graph_peak: self.voice_graph_peak,
-            clipping_samples: self.clipping_samples,
+            clipping_samples: 0,
             nonfinite_samples: self.nonfinite_samples,
         }
     }
@@ -2978,18 +3108,19 @@ impl GraphEngine {
             instance.reset();
             instance.restore_parameters();
         }
+        if let Some(effects) = &mut self.stereo_effects {
+            effects.reset();
+        }
+        self.effects_nonfinite_seen = 0;
     }
     pub fn reset(&mut self) {
         self.clock = 0;
         self.age = 0;
-        self.peak = 0.;
         self.voice_graph_peak = 0.0;
         self.instrument_output_peak = 0.0;
         self.polyphonic_peak = 0.0;
-        self.pre_protection_peak = 0.0;
-        self.sum_squares = 0.0;
-        self.samples = 0;
-        self.clipping_samples = 0;
+        self.post_effects_peak = 0.0;
+        self.master_output.reset();
         self.nonfinite_samples = 0;
         self.parameter_cursor = 0;
         for (slot, instance) in &mut self.voices {
@@ -2997,8 +3128,19 @@ impl GraphEngine {
             instance.reset();
             instance.restore_parameters();
         }
+        if let Some(effects) = &mut self.stereo_effects {
+            effects.reset();
+        }
+        self.effects_nonfinite_seen = 0;
     }
     pub fn render(&mut self, out: &mut [f32]) -> Result<(), &'static str> {
+        self.render_internal(out, true)
+    }
+    /// Render instrument output without engine master gain or final ceiling.
+    pub fn render_pre_master(&mut self, out: &mut [f32]) -> Result<(), &'static str> {
+        self.render_internal(out, false)
+    }
+    fn render_internal(&mut self, out: &mut [f32], apply_master: bool) -> Result<(), &'static str> {
         if !out.len().is_multiple_of(2) {
             return Err("render buffer must contain interleaved stereo frames");
         }
@@ -3045,26 +3187,45 @@ impl GraphEngine {
                 sum += s;
             }
             self.polyphonic_peak = self.polyphonic_peak.max(sum.abs());
-            self.master_gain +=
-                (self.master_gain_target - self.master_gain) * self.master_gain_step;
-            let mut pre_protection = sum * self.master_gain;
-            if !pre_protection.is_finite() {
-                self.nonfinite_samples = self.nonfinite_samples.saturating_add(2);
-                pre_protection = 0.0;
+            let (left, right) = if let Some(effects) = &mut self.stereo_effects {
+                effects.process_frame((sum, sum))
+            } else {
+                (sum, sum)
+            };
+            if let Some(effects) = &self.stereo_effects {
+                let count = effects.nonfinite_samples();
+                self.nonfinite_samples = self
+                    .nonfinite_samples
+                    .saturating_add(count.saturating_sub(self.effects_nonfinite_seen));
+                self.effects_nonfinite_seen = count;
             }
-            self.pre_protection_peak = self.pre_protection_peak.max(pre_protection.abs());
-            if pre_protection.abs() > OUTPUT_CEILING {
-                self.clipping_samples = self.clipping_samples.saturating_add(2);
+            self.post_effects_peak = self.post_effects_peak.max(left.abs()).max(right.abs());
+            let mut pre_protection = (left, right);
+            for sample in [&mut pre_protection.0, &mut pre_protection.1] {
+                if !sample.is_finite() {
+                    self.nonfinite_samples = self.nonfinite_samples.saturating_add(1);
+                    *sample = 0.0;
+                }
             }
-            let y = pre_protection.clamp(-OUTPUT_CEILING, OUTPUT_CEILING);
-            self.peak = self.peak.max(y.abs());
-            self.sum_squares += y as f64 * y as f64 * 2.0;
-            self.samples = self.samples.saturating_add(2);
-            frame[0] = y;
-            frame[1] = y;
+            frame[0] = pre_protection.0;
+            frame[1] = pre_protection.1;
             self.clock = self.clock.checked_add(1).ok_or("sample clock overflow")?;
         }
+        if apply_master {
+            self.master_output.process(out);
+        }
         Ok(())
+    }
+    pub fn set_stereo_effects(&mut self, graph: stereo::CompiledStereoGraph) {
+        self.stereo_effects = Some(graph.instantiate());
+    }
+    pub fn clear_stereo_effects(&mut self) {
+        self.stereo_effects = None;
+    }
+    pub fn stereo_effect_memory_bytes(&self) -> usize {
+        self.stereo_effects
+            .as_ref()
+            .map_or(0, stereo::StereoGraphInstance::memory_bytes)
     }
 }
 
@@ -3108,6 +3269,8 @@ pub struct OutputStatistics {
     pub rms: f32,
     pub rms_dbfs: f32,
     pub pre_protection_peak: f32,
+    /// Peak of the post-effects stereo signal before engine master gain.
+    pub post_effects_peak: f32,
     pub instrument_output_peak: f32,
     pub polyphonic_peak: f32,
     pub voice_graph_peak: f32,
@@ -3115,6 +3278,116 @@ pub struct OutputStatistics {
     pub clipping_samples: u64,
     /// Non-finite internal or master-output channel samples replaced with silence.
     pub nonfinite_samples: u64,
+}
+
+/// Engine-wide gain and final stereo ceiling, deliberately outside instruments.
+pub struct MasterOutput {
+    current_gain: f32,
+    target_gain: f32,
+    gain_step: f32,
+    samples: u64,
+    peak: f32,
+    sum_squares: f64,
+    pre_master_peak: f32,
+    pre_protection_peak: f32,
+    clipping_samples: u64,
+    nonfinite_samples: u64,
+}
+impl MasterOutput {
+    pub fn new(sample_rate: f32, gain: f32) -> Result<Self, String> {
+        if !sample_rate.is_finite()
+            || !(8000.0..=384000.0).contains(&sample_rate)
+            || !gain.is_finite()
+            || !(0.0..=1.0).contains(&gain)
+        {
+            return Err("invalid master output configuration".into());
+        }
+        Ok(Self {
+            current_gain: gain,
+            target_gain: gain,
+            gain_step: 1.0 - (-1.0 / (sample_rate * MASTER_SMOOTHING_SECONDS)).exp(),
+            samples: 0,
+            peak: 0.0,
+            sum_squares: 0.0,
+            pre_master_peak: 0.0,
+            pre_protection_peak: 0.0,
+            clipping_samples: 0,
+            nonfinite_samples: 0,
+        })
+    }
+    pub fn set_gain(&mut self, gain: f32) -> Result<(), String> {
+        if !gain.is_finite() || !(0.0..=1.0).contains(&gain) {
+            return Err("master volume must be finite and in 0..=1".into());
+        }
+        self.target_gain = gain;
+        Ok(())
+    }
+    pub fn gain(&self) -> f32 {
+        self.current_gain
+    }
+    pub fn gain_target(&self) -> f32 {
+        self.target_gain
+    }
+    pub fn reset(&mut self) {
+        self.current_gain = self.target_gain;
+        self.samples = 0;
+        self.peak = 0.0;
+        self.sum_squares = 0.0;
+        self.pre_master_peak = 0.0;
+        self.pre_protection_peak = 0.0;
+        self.clipping_samples = 0;
+        self.nonfinite_samples = 0;
+    }
+    pub fn process(&mut self, stereo: &mut [f32]) {
+        if !stereo.len().is_multiple_of(2) {
+            stereo.fill(0.0);
+            return;
+        }
+        for frame in stereo.as_chunks_mut::<2>().0 {
+            self.current_gain += (self.target_gain - self.current_gain) * self.gain_step;
+            for x in frame {
+                let input = if x.is_finite() {
+                    *x
+                } else {
+                    self.nonfinite_samples = self.nonfinite_samples.saturating_add(1);
+                    0.0
+                };
+                self.pre_master_peak = self.pre_master_peak.max(input.abs());
+                let mut y = input * self.current_gain;
+                if !y.is_finite() {
+                    self.nonfinite_samples = self.nonfinite_samples.saturating_add(1);
+                    y = 0.0
+                }
+                self.pre_protection_peak = self.pre_protection_peak.max(y.abs());
+                if y.abs() > OUTPUT_CEILING {
+                    self.clipping_samples = self.clipping_samples.saturating_add(1)
+                }
+                *x = y.clamp(-OUTPUT_CEILING, OUTPUT_CEILING);
+                self.peak = self.peak.max(x.abs());
+                self.sum_squares += (*x as f64) * (*x as f64);
+                self.samples = self.samples.saturating_add(1)
+            }
+        }
+    }
+    pub fn statistics(&self, mut stats: OutputStatistics) -> OutputStatistics {
+        let rms = if self.samples == 0 {
+            0.0
+        } else {
+            (self.sum_squares / self.samples as f64).sqrt() as f32
+        };
+        stats.samples = self.samples;
+        stats.peak = self.peak;
+        stats.peak_dbfs = dbfs(self.peak);
+        stats.rms = rms;
+        stats.rms_dbfs = dbfs(rms);
+        stats.post_effects_peak = self.pre_master_peak;
+        stats.pre_protection_peak = self.pre_protection_peak;
+        stats.clipping_samples = self.clipping_samples;
+        stats.nonfinite_samples = stats
+            .nonfinite_samples
+            .saturating_add(self.nonfinite_samples);
+        stats
+    }
 }
 fn dbfs(amplitude: f32) -> f32 {
     if amplitude <= 0.0 {
@@ -3530,6 +3803,60 @@ mod runtime_tests {
     }
 
     #[test]
+    fn premaster_boundary_keeps_headroom_and_shared_master_limits_once() {
+        let preset = crate::Preset::default();
+        let mut graph = baseline_graph(&preset);
+        graph.instrument_gain = 4.0;
+        let compiled = graph.compile().unwrap();
+        let mut pre = GraphEngine::from_graph(48_000.0, compiled.clone(), 0.1).unwrap();
+        let mut final_engine = GraphEngine::from_graph(48_000.0, compiled, 1.0).unwrap();
+        pre.note_on(69, None).unwrap();
+        final_engine.note_on(69, None).unwrap();
+        let mut pre_samples = [0.0; 2048];
+        let mut final_samples = [0.0; 2048];
+        pre.render_pre_master(&mut pre_samples).unwrap();
+        final_engine.render(&mut final_samples).unwrap();
+        assert!(
+            pre_samples
+                .iter()
+                .any(|sample| sample.abs() > OUTPUT_CEILING)
+        );
+        assert!(
+            final_samples
+                .iter()
+                .all(|sample| sample.is_finite() && sample.abs() <= OUTPUT_CEILING)
+        );
+        let stats = final_engine.output_statistics();
+        assert_eq!(stats.samples, final_samples.len() as u64);
+        assert!(stats.clipping_samples > 0);
+    }
+
+    #[test]
+    fn master_statistics_count_actual_stereo_channel_samples() {
+        let mut master = MasterOutput::new(48_000.0, 1.0).unwrap();
+        let mut stereo = [1.2, 0.4, -0.4, -1.2];
+        master.process(&mut stereo);
+        assert_eq!(stereo, [0.95, 0.4, -0.4, -0.95]);
+        let stats = master.statistics(OutputStatistics {
+            samples: 0,
+            peak: 0.0,
+            peak_dbfs: f32::NEG_INFINITY,
+            rms: 0.0,
+            rms_dbfs: f32::NEG_INFINITY,
+            pre_protection_peak: 0.0,
+            post_effects_peak: 0.0,
+            instrument_output_peak: 0.0,
+            polyphonic_peak: 0.0,
+            voice_graph_peak: 0.0,
+            clipping_samples: 0,
+            nonfinite_samples: 0,
+        });
+        assert_eq!(stats.samples, 4);
+        assert_eq!(stats.clipping_samples, 2);
+        assert!((stats.rms - 0.7289).abs() < 0.001);
+    }
+
+    #[test]
     fn baseline_signal_stages_are_calibrated_and_finite() {
         let definition = baseline_graph(&crate::Preset::default());
         let instrument_gain = definition.instrument_gain;
@@ -3849,5 +4176,51 @@ mod runtime_tests {
             upper,
             upper / carrier,
         );
+    }
+}
+pub mod stereo;
+
+/// Programmatic atomic instrument definition: immutable voice topology plus optional stereo graph.
+#[derive(Clone, Debug)]
+pub struct InstrumentDefinition {
+    pub id: String,
+    pub voice_graph: GraphDef,
+    pub effects_graph: Option<stereo::StereoGraphDef>,
+}
+impl InstrumentDefinition {
+    pub fn prepare(&self, sample_rate: f32) -> Result<PreparedInstrumentDefinition, String> {
+        Ok(PreparedInstrumentDefinition {
+            id: self.id.clone(),
+            voice_graph: self.voice_graph.compile().map_err(|e| e.to_string())?,
+            effects_graph: self
+                .effects_graph
+                .as_ref()
+                .map(|g| g.compile(sample_rate))
+                .transpose()?,
+        })
+    }
+}
+/// Immutable compiled topology; runtime state is created separately for every instance.
+pub struct PreparedInstrumentDefinition {
+    pub id: String,
+    voice_graph: CompiledGraph,
+    effects_graph: Option<stereo::CompiledStereoGraph>,
+}
+impl PreparedInstrumentDefinition {
+    pub fn instantiate(&self, sample_rate: f32, master_gain: f32) -> Result<GraphEngine, String> {
+        let mut engine =
+            GraphEngine::from_graph(sample_rate, self.voice_graph.clone(), master_gain)?;
+        if let Some(graph) = &self.effects_graph {
+            engine.set_stereo_effects(graph.clone());
+        }
+        Ok(engine)
+    }
+    pub fn voice_memory_bytes(&self) -> usize {
+        self.voice_graph.memory_per_voice * crate::VOICES
+    }
+    pub fn effects_memory_bytes(&self) -> usize {
+        self.effects_graph
+            .as_ref()
+            .map_or(0, stereo::CompiledStereoGraph::memory_bytes)
     }
 }

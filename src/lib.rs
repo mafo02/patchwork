@@ -282,6 +282,41 @@ mod tests {
         }];
         assert!(render_events(&mut a, &mut [], &invalid, 64).is_err());
     }
+
+    #[test]
+    fn same_frame_note_events_preserve_submission_order_and_positive_gate_minimum() {
+        let note_on = NoteEvent {
+            sample: 0,
+            note: 60,
+            on: true,
+            velocity: 0.8,
+            gate_frames: 0,
+        };
+        let note_off = NoteEvent {
+            on: false,
+            ..note_on
+        };
+        let mut on_then_off = Engine::new(48_000.0, Preset::default()).unwrap();
+        let mut off_then_on = Engine::new(48_000.0, Preset::default()).unwrap();
+        let mut first = [0.0_f32; 128];
+        let mut second = [0.0_f32; 128];
+        render_events(&mut on_then_off, &mut first, &[note_on, note_off], 64).unwrap();
+        render_events(&mut off_then_on, &mut second, &[note_off, note_on], 64).unwrap();
+        assert!(first.iter().all(|sample| *sample == 0.0));
+        assert!(second.iter().any(|sample| *sample != 0.0));
+
+        let mut one_frame_gate = Engine::new(48_000.0, Preset::default()).unwrap();
+        assert!(one_frame_gate.note_on(60, Some(0)).is_err());
+        assert!(
+            one_frame_gate
+                .note_on_velocity(60, f32::NAN, Some(1))
+                .is_err()
+        );
+        one_frame_gate.note_on(60, Some(1)).unwrap();
+        let mut one_frame = [0.0_f32; 4];
+        one_frame_gate.render(&mut one_frame).unwrap();
+        assert_eq!(one_frame_gate.held_voices(), 0);
+    }
     #[test]
     fn adsr_gate_and_panic() {
         let mut p = Preset {

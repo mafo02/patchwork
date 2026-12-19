@@ -23,6 +23,7 @@ pub const OBSERVATION_CAPACITY: usize = 32;
 pub const MAX_COMMANDS_PER_CALLBACK: usize = 64;
 pub const TIMING_CAPACITY: usize = 1_024;
 const MAX_CROSSFADE_FRAMES: usize = 128;
+const PANIC_FADE_FRAMES: usize = 64;
 const MAX_RENDER_CHUNK_FRAMES: usize = 256;
 const OBSERVATION_INTERVAL_SECONDS: f32 = 0.05;
 
@@ -100,6 +101,9 @@ pub struct RealtimeObservation {
     pub master_gain: f32,
     pub callback_peak: f32,
     pub callback_rms: f32,
+    pub invalid_buffers: u64,
+    pub invalid_commands: u64,
+    pub render_errors: u64,
     pub statistics: OutputStatistics,
 }
 
@@ -122,6 +126,9 @@ impl AuditionClient {
         if matches!(kind, RealtimeCommandKind::AllNotesOff) {
             self.panic();
             return true;
+        }
+        if let RealtimeCommandKind::SetMasterGain { gain } = kind {
+            return self.set_master_gain_target(gain);
         }
         let published_ns = self.monotonic_ns();
         let input_received_ns = self.input_received_ns.take().unwrap_or(published_ns);
@@ -224,12 +231,26 @@ pub struct RealtimeAudio {
     master_output: MasterOutput,
     crossfade_from: Option<usize>,
     crossfade_remaining: usize,
+    crossfade_total: usize,
+    pending_activation: Option<usize>,
     panic_fade_remaining: usize,
+    panic_fade_total: usize,
     frames_until_observation: u64,
     observation_interval_frames: u64,
     failed_commands: u64,
+    invalid_buffers: u64,
+    invalid_commands: u64,
+    render_errors: u64,
     callback_peak: f32,
     callback_rms: f32,
+}
+
+fn transition_frames(sample_rate: f32, reference_frames: usize) -> usize {
+    ((reference_frames as f64 * sample_rate as f64 / 48_000.0).round() as usize).max(1)
+}
+
+fn panic_fade_gain(remaining_frames_including_current: usize, total_frames: usize) -> f32 {
+    remaining_frames_including_current.saturating_sub(1) as f32 / total_frames.max(1) as f32
 }
 
 pub fn realtime_channel(
@@ -297,10 +318,16 @@ pub fn realtime_channel(
         master_output,
         crossfade_from: None,
         crossfade_remaining: 0,
+        crossfade_total: transition_frames(sample_rate, MAX_CROSSFADE_FRAMES),
+        pending_activation: None,
         panic_fade_remaining: 0,
+        panic_fade_total: transition_frames(sample_rate, PANIC_FADE_FRAMES),
         frames_until_observation: observation_interval_frames,
         observation_interval_frames,
         failed_commands: 0,
+        invalid_buffers: 0,
+        invalid_commands: 0,
+        render_errors: 0,
         callback_peak: 0.0,
         callback_rms: 0.0,
     };
@@ -313,6 +340,7 @@ impl RealtimeAudio {
     pub fn process(&mut self, output: &mut [f32]) {
         if !output.len().is_multiple_of(2) {
             output.fill(0.0);
+            self.invalid_buffers = self.invalid_buffers.saturating_add(1);
             return;
         }
         let callback_started_ns = self.monotonic_ns();
@@ -325,6 +353,11 @@ impl RealtimeAudio {
             let transition_remaining = self
                 .crossfade_from
                 .map_or(self.panic_fade_remaining, |_| self.crossfade_remaining);
+            let transition_remaining = if self.panic_fade_remaining > 0 {
+                transition_remaining.min(self.panic_fade_remaining)
+            } else {
+                transition_remaining
+            };
             let count = (total_frames - written_frames)
                 .min(MAX_RENDER_CHUNK_FRAMES)
                 .min(if transition_remaining > 0 {
@@ -345,14 +378,19 @@ impl RealtimeAudio {
                 {
                     output[sample_start..sample_end].fill(0.0);
                     self.failed_commands = self.failed_commands.saturating_add(1);
+                    self.render_errors = self.render_errors.saturating_add(1);
+                    for engine in &mut self.engines {
+                        engine.panic_immediate();
+                    }
                     self.crossfade_from = None;
                     self.crossfade_remaining = 0;
+                    self.pending_activation = None;
                     written_frames += count;
                     continue;
                 }
                 for frame in 0..count {
-                    let elapsed = MAX_CROSSFADE_FRAMES - self.crossfade_remaining;
-                    let mix = ((elapsed + frame + 1) as f32 / MAX_CROSSFADE_FRAMES as f32).min(1.0);
+                    let elapsed = self.crossfade_total - self.crossfade_remaining;
+                    let mix = ((elapsed + frame + 1) as f32 / self.crossfade_total as f32).min(1.0);
                     for channel in 0..2 {
                         let offset = frame * 2 + channel;
                         output[sample_start + offset] =
@@ -363,6 +401,7 @@ impl RealtimeAudio {
                 if self.crossfade_remaining == 0 {
                     self.engines[old_index].panic_immediate();
                     self.crossfade_from = None;
+                    self.start_pending_activation();
                 }
             } else if self.engines[self.active_instrument]
                 .render_pre_master(&mut output[sample_start..sample_end])
@@ -370,20 +409,27 @@ impl RealtimeAudio {
             {
                 output[sample_start..sample_end].fill(0.0);
                 self.failed_commands = self.failed_commands.saturating_add(1);
+                self.render_errors = self.render_errors.saturating_add(1);
+                self.engines[self.active_instrument].panic_immediate();
             }
 
             if self.panic_fade_remaining > 0 {
                 let count_to_silence = count.min(self.panic_fade_remaining);
                 for frame in 0..count_to_silence {
-                    let gain = (self.panic_fade_remaining - frame - 1) as f32
-                        / (self.panic_fade_remaining.max(1) as f32);
+                    let gain =
+                        panic_fade_gain(self.panic_fade_remaining - frame, self.panic_fade_total);
                     let offset = sample_start + frame * 2;
                     output[offset] *= gain;
                     output[offset + 1] *= gain;
                 }
                 self.panic_fade_remaining -= count_to_silence;
                 if self.panic_fade_remaining == 0 {
-                    self.engines[self.active_instrument].panic_immediate();
+                    for engine in &mut self.engines {
+                        engine.panic_immediate();
+                    }
+                    self.crossfade_from = None;
+                    self.crossfade_remaining = 0;
+                    self.start_pending_activation();
                 }
             }
             written_frames += count;
@@ -440,16 +486,12 @@ impl RealtimeAudio {
             return;
         }
         self.observed_panic_generation = requested;
-        for (index, engine) in self.engines.iter_mut().enumerate() {
-            if index == self.active_instrument {
-                engine.panic();
-            } else {
-                engine.panic_immediate();
-            }
+        if let Some(old) = self.crossfade_from {
+            self.engines[old].panic();
         }
-        self.crossfade_from = None;
-        self.crossfade_remaining = 0;
-        self.panic_fade_remaining = 64;
+        self.engines[self.active_instrument].panic();
+        self.pending_activation = None;
+        self.panic_fade_remaining = self.panic_fade_total;
     }
 
     fn consume_commands(&mut self, callback_started_ns: u64, callback_frames: u32) {
@@ -473,30 +515,44 @@ impl RealtimeAudio {
             }
             let outcome = match command.kind {
                 RealtimeCommandKind::NoteOn { note, velocity } => {
-                    if self.engines[self.active_instrument]
-                        .note_on_velocity(note, velocity, None)
-                        .is_err()
+                    if !valid_trigger(&self.engines[self.active_instrument], note, velocity, None)
+                        || self.engines[self.active_instrument]
+                            .note_on_velocity(note, velocity, None)
+                            .is_err()
                     {
                         self.failed_commands = self.failed_commands.saturating_add(1);
+                        self.invalid_commands = self.invalid_commands.saturating_add(1);
                         CommandOutcome::Rejected
                     } else {
                         CommandOutcome::Applied
                     }
                 }
                 RealtimeCommandKind::NoteOff { note } => {
-                    self.engines[self.active_instrument].note_off(note);
-                    CommandOutcome::Applied
+                    if note > 127 {
+                        self.failed_commands = self.failed_commands.saturating_add(1);
+                        self.invalid_commands = self.invalid_commands.saturating_add(1);
+                        CommandOutcome::Rejected
+                    } else {
+                        self.engines[self.active_instrument].note_off(note);
+                        CommandOutcome::Applied
+                    }
                 }
                 RealtimeCommandKind::TriggerNote {
                     note,
                     velocity,
                     gate_frames,
                 } => {
-                    if self.engines[self.active_instrument]
+                    if !valid_trigger(
+                        &self.engines[self.active_instrument],
+                        note,
+                        velocity,
+                        Some(gate_frames),
+                    ) || self.engines[self.active_instrument]
                         .note_on_velocity(note, velocity, Some(gate_frames))
                         .is_err()
                     {
                         self.failed_commands = self.failed_commands.saturating_add(1);
+                        self.invalid_commands = self.invalid_commands.saturating_add(1);
                         CommandOutcome::Rejected
                     } else {
                         CommandOutcome::Applied
@@ -504,11 +560,10 @@ impl RealtimeAudio {
                 }
                 RealtimeCommandKind::SetMasterGain { gain } => {
                     if gain.is_finite() && (0.0..=1.0).contains(&gain) {
-                        self.master_gain_target
-                            .store(gain.to_bits(), Ordering::Release);
                         CommandOutcome::Applied
                     } else {
                         self.failed_commands = self.failed_commands.saturating_add(1);
+                        self.invalid_commands = self.invalid_commands.saturating_add(1);
                         CommandOutcome::Rejected
                     }
                 }
@@ -521,18 +576,13 @@ impl RealtimeAudio {
                     let new_index = index as usize;
                     if new_index >= self.engines.len() {
                         self.failed_commands = self.failed_commands.saturating_add(1);
+                        self.invalid_commands = self.invalid_commands.saturating_add(1);
                         CommandOutcome::Rejected
+                    } else if self.panic_fade_remaining > 0 || self.crossfade_from.is_some() {
+                        self.pending_activation = Some(new_index);
+                        CommandOutcome::Applied
                     } else if new_index != self.active_instrument {
-                        if let Some(previous_crossfade) = self.crossfade_from.take() {
-                            self.engines[previous_crossfade].panic_immediate();
-                        }
-                        let old_index = self.active_instrument;
-                        self.engines[old_index].panic();
-                        self.engines[new_index].panic_immediate();
-                        self.active_instrument = new_index;
-                        self.crossfade_from = Some(old_index);
-                        self.crossfade_remaining = MAX_CROSSFADE_FRAMES;
-                        self.panic_fade_remaining = 0;
+                        self.begin_activation(new_index);
                         CommandOutcome::Applied
                     } else {
                         CommandOutcome::Applied
@@ -540,6 +590,29 @@ impl RealtimeAudio {
                 }
             };
             self.record_timing(command, callback_started_ns, callback_frames, outcome);
+        }
+    }
+
+    fn begin_activation(&mut self, new_index: usize) {
+        if new_index == self.active_instrument {
+            return;
+        }
+        let old_index = self.active_instrument;
+        self.engines[old_index].panic();
+        self.engines[new_index].panic_immediate();
+        self.active_instrument = new_index;
+        self.crossfade_from = Some(old_index);
+        self.crossfade_total =
+            transition_frames(self.engines[new_index].sample_rate(), MAX_CROSSFADE_FRAMES);
+        self.crossfade_remaining = self.crossfade_total;
+    }
+
+    fn start_pending_activation(&mut self) {
+        if self.panic_fade_remaining == 0
+            && self.crossfade_from.is_none()
+            && let Some(index) = self.pending_activation.take()
+        {
+            self.begin_activation(index);
         }
     }
 
@@ -593,12 +666,23 @@ impl RealtimeAudio {
             master_gain: self.master_output.gain(),
             callback_peak: self.callback_peak,
             callback_rms: self.callback_rms,
-            statistics: engine.output_statistics(),
+            invalid_buffers: self.invalid_buffers,
+            invalid_commands: self.invalid_commands,
+            render_errors: self.render_errors,
+            statistics: self.output_statistics(),
         };
         if self.observations.push(observation).is_err() {
             self.observation_drops.fetch_add(1, Ordering::Relaxed);
         }
     }
+}
+
+fn valid_trigger(engine: &Engine, note: u8, velocity: f32, gate: Option<u64>) -> bool {
+    note <= 127
+        && velocity.is_finite()
+        && (0.0..=1.0).contains(&velocity)
+        && gate
+            .is_none_or(|frames| frames > 0 && engine.sample_clock().checked_add(frames).is_some())
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -791,10 +875,16 @@ mod tests {
                     master_output: MasterOutput::new(48_000.0, 0.7).unwrap(),
                     crossfade_from: None,
                     crossfade_remaining: 0,
+                    crossfade_total: transition_frames(48_000.0, MAX_CROSSFADE_FRAMES),
+                    pending_activation: None,
                     panic_fade_remaining: 0,
+                    panic_fade_total: transition_frames(48_000.0, PANIC_FADE_FRAMES),
                     frames_until_observation: 2_400,
                     observation_interval_frames: 2_400,
                     failed_commands: 0,
+                    invalid_buffers: 0,
+                    invalid_commands: 0,
+                    render_errors: 0,
                     callback_peak: 0.0,
                     callback_rms: 0.0,
                 },
@@ -865,6 +955,111 @@ mod tests {
         audio.process(&mut output);
         assert_eq!(audio.active_instrument(), 1);
         assert_eq!(audio.master_gain, 0.4);
+    }
+
+    #[test]
+    fn newest_master_gain_target_survives_queue_pressure_switching_and_panic() {
+        let (mut client, mut audio) = test_channel(COMMAND_CAPACITY);
+        assert!(client.publish(RealtimeCommandKind::SetMasterGain { gain: 0.2 }));
+        for _ in 0..COMMAND_CAPACITY {
+            assert!(client.publish(RealtimeCommandKind::NoteOn {
+                note: 60,
+                velocity: 0.5,
+            }));
+        }
+        assert!(client.publish(RealtimeCommandKind::SetMasterGain { gain: 0.83 }));
+        let mut block = [0.0_f32; 2_048];
+        for _ in 0..4 {
+            audio.process(&mut block);
+        }
+        assert_eq!(audio.master_gain, 0.83);
+
+        assert!(client.publish(RealtimeCommandKind::ActivateInstrument { index: 1 }));
+        audio.process(&mut block);
+        assert_eq!(audio.master_gain, 0.83);
+        client.panic();
+        audio.process(&mut block);
+        assert_eq!(audio.master_gain, 0.83);
+    }
+
+    #[test]
+    fn repeated_activation_coalesces_to_latest_after_bounded_crossfades() {
+        let preset = Preset::default();
+        let engines = reference_instruments(&preset)
+            .into_iter()
+            .take(3)
+            .map(|(_, graph)| Engine::from_graph(48_000.0, graph.compile().unwrap(), 0.7).unwrap())
+            .collect();
+        let (mut client, mut audio) = realtime_channel(engines, 0, 0.7).unwrap();
+        let mut block = [0.0_f32; 256];
+        assert!(client.publish(RealtimeCommandKind::ActivateInstrument { index: 1 }));
+        assert!(client.publish(RealtimeCommandKind::ActivateInstrument { index: 2 }));
+        audio.process(&mut block);
+        assert_eq!(audio.active_instrument(), 2);
+        assert!(audio.crossfade_from.is_some());
+        audio.process(&mut block);
+        assert!(audio.crossfade_from.is_none());
+        assert_eq!(audio.active_instrument(), 2);
+    }
+
+    #[test]
+    fn panic_during_crossfade_fades_combined_signal_then_honours_new_activation() {
+        let (mut client, mut audio) = test_channel(COMMAND_CAPACITY);
+        let mut short = [0.0_f32; 128];
+        assert!(client.publish(RealtimeCommandKind::ActivateInstrument { index: 1 }));
+        audio.process(&mut short); // half of the 128-frame crossfade
+        assert!(audio.crossfade_from.is_some());
+        client.panic();
+        assert!(client.publish(RealtimeCommandKind::ActivateInstrument { index: 0 }));
+        let mut block = [0.0_f32; 256];
+        audio.process(&mut block);
+        assert_eq!(audio.active_instrument(), 0);
+        assert!(audio.crossfade_from.is_some());
+        audio.process(&mut block);
+        assert!(audio.crossfade_from.is_none());
+    }
+
+    #[test]
+    fn panic_fade_is_partition_independent_and_completes_at_reference_duration() {
+        fn render(parts: &[usize]) -> Vec<f32> {
+            let (mut client, mut audio) = test_channel(COMMAND_CAPACITY);
+            assert!(client.publish(RealtimeCommandKind::NoteOn {
+                note: 60,
+                velocity: 0.9
+            }));
+            audio.process(&mut [0.0_f32; 256]);
+            client.panic();
+            let mut output = Vec::new();
+            let mut block = [0.0_f32; 1024];
+            let mut left = 96;
+            let mut ix = 0;
+            while left > 0 {
+                let frames = parts[ix % parts.len()].min(left);
+                audio.process(&mut block[..frames * 2]);
+                output.extend_from_slice(&block[..frames * 2]);
+                left -= frames;
+                ix += 1;
+            }
+            output
+        }
+        let one = render(&[96]);
+        let irregular = render(&[1, 7, 16, 31, 32, 9]);
+        assert_eq!(one, irregular);
+        assert!(one[128..].iter().all(|sample| *sample == 0.0));
+        assert_eq!(transition_frames(48_000.0, PANIC_FADE_FRAMES), 64);
+        assert_eq!(transition_frames(96_000.0, PANIC_FADE_FRAMES), 128);
+        for total in [1, 7, 16, 31, 32, 63, 64, 65, 128, 256, 512] {
+            let gains = (1..=total)
+                .rev()
+                .map(|remaining| panic_fade_gain(remaining, total))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                gains.first().copied(),
+                Some((total - 1) as f32 / total as f32)
+            );
+            assert_eq!(gains.last().copied(), Some(0.0));
+            assert!(gains.windows(2).all(|pair| pair[1] <= pair[0]));
+        }
     }
 
     #[test]

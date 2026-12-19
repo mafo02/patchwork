@@ -1,17 +1,18 @@
 # Patchwork — project state
 
-Snapshot: 2026-12-19, M2.8 implemented and validated offline on local `main`.
+Snapshot: 2026-12-19, M2.8.1 implemented and validated offline on local `main`.
 
 This document is a lightweight coordination snapshot, not an implementation specification. Check the current repository before using it for milestone decisions.
 
 ## Current position
 
 - Repository: [mafo02/patchwork](https://github.com/mafo02/patchwork).
-- M2.8: implementation complete; validation and measurements are recorded in [M2.8 engineering results](dsp/rust-m2.8.md). Changes are committed locally on `main`; the remote is unchanged.
-- Acceptance: automated/offline validation and maintainer subjective musical acceptance are complete. Formal CoreAudio hardware stress validation remains pending.
+- M2.8: accepted; validation and measurements are recorded in [M2.8 engineering results](dsp/rust-m2.8.md). Formal CoreAudio hardware stress validation remains pending.
+- M2.8.1: corrective implementation and automated/offline validation complete; local commit on `main`, not pushed. Results and open acceptance are in [engineering results](engineering/rust-m2.8.1.md) and the [findings register](reviews/m2.8.1-findings.md).
 - Next planned milestone: M2.9 — dynamics and tonal processing.
 - Primary development and listening platform: macOS ARM64, Apple M1.
 - Technology: native Rust, Cargo, CPAL, Clap; Ratatui/Crossterm only for limited audition until M4. Consult the current pinned toolchain in the repository.
+- Deferred structural debt remains: decomposing `graph/mod.rs`, `main.rs` and `response_bench.rs`, catalogue extraction, general parameter/error architecture, and broad CLI or presentation redesign. M2.8.1 fixes stayed local and focused.
 
 ## Established musical capabilities
 
@@ -25,6 +26,7 @@ This document is a lightweight coordination snapshot, not an implementation spec
 | M2.6 | Atomic instrument definitions, independent stereo effect graphs, shared free-running modulation, serial/parallel routing and a pre-master output boundary. |
 | M2.7 | Preallocated fractional delay, stereo Delay/Chorus, independent effect tails and three reference instruments. |
 | M2.8 | Eight-line FDN reverb, diffusion, damping, predelay, early reflections, mid/side width, three reference instruments and offline demonstrations. |
+| M2.8.1 | Corrective runtime hardening for callback safety, reusable parameter scheduling, parameter persistence, panic and transition semantics, gain ownership, sample rates, validation, diagnostics and benchmark correctness; no new musical capabilities. |
 
 ## Current architecture
 
@@ -63,6 +65,15 @@ The maintainer has completed subjective musical acceptance. `system_profiler SPA
 - Paced response simulations cover 128- and 256-frame workloads. They establish callback timing and recovery behavior only; they do not prove physical callback deadlines or hardware underrun behavior.
 - Physical output acceptance is unavailable on this host. Live CoreAudio audition and the ten-minute stress run remain outstanding.
 
+## M2.8.1 validation and acceptance
+
+- Baseline checks and 105 offline release benchmarks were captured at `19f5361` before implementation; the same seven-instrument, five-voice-count, three-run matrix and Glass Tide Cathedral 128/256-frame response scenario were repeated afterward. Comparison and limitations are in the M2.8.1 engineering report.
+- `cargo fmt --all -- --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test` (93 library, 20 binary and one callback allocation integration test), `cargo build --release`, `make test` and `git diff --check` passed.
+- Selected callback allocation/deallocation tests measured zero allocations and frees across rendering, parameter, invalid-input, effects, activation, panic and reset paths. This is path coverage, not an absolute proof for every callback-reachable operation.
+- Seven representative M2.8 renders match byte-for-byte before and after the correction. M2.7 compatibility is preserved through the unchanged M2.8 golden renders.
+- Paced rapid-run callback p50 increased about 1–2.3% after; deadline exceedance counts also increased. The simulation is host-sensitive and cannot be treated as hardware latency. Full before/after details are documented.
+- Maintainer subjective acceptance of M2.8 remains complete. Focused listening for M2.8.1 transition/panic behavior is pending. `system_profiler SPAudioDataType` reports no devices, so live CoreAudio and formal hardware stress acceptance remain unavailable.
+
 Suggested starting commands on the maintainer's Mac:
 
 ```sh
@@ -86,6 +97,7 @@ Future named composition should permit a parent such as "Full Mental Overdrive" 
 |---|---|
 | M2.7 | Time-domain effects (delay, chorus) |
 | M2.8 | Reverb and spatial processing |
+| M2.8.1 | Corrective runtime hardening |
 | M2.9 | Dynamics and tonal processing |
 | M3.0 | Named instrument composition |
 | M3.1 | Declarative instrument definitions |

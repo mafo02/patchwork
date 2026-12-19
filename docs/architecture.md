@@ -1,6 +1,6 @@
 # Architecture
 
-Status: Core-first Rust engine with typed voice and instrument stereo graphs, responsive audition and independent instrument/master lifecycles, M2.8 reverb and spatial processing.
+Status: Core-first Rust engine with typed voice and instrument stereo graphs, responsive audition and independent instrument/master lifecycles, M2.8 reverb and spatial processing, and M2.8.1 runtime contracts.
 
 ## 1. Architectural intent
 
@@ -181,6 +181,8 @@ Owns:
 - Prepared graph instances and sample-time event execution.
 
 This domain performs bounded work and must not allocate, deallocate, block, log or perform I/O during rendering.
+
+The contract covers every callback-reachable path, including invalid input, error recovery, parameter application, panic, reset, instrument activation, crossfades and statistics. See [runtime contracts](architecture/runtime-contracts.md) for parameter persistence, gain ownership, transition and timing semantics, and [the M2.8.1 findings register](reviews/m2.8.1-findings.md) for corrective evidence.
 
 ### Communication
 

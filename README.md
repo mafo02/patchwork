@@ -69,7 +69,9 @@ The original Zig implementation completed M0 and M1 and is preserved under the G
 
 M1.R established the Rust musical engine foundation. M2.1 established typed modular instrument graphs, and M2.2 added subtractive synthesis and musical character. M2.3 introduced focused instrument audition; M2.4 completed both playable keyboard rows, accessible performance controls, live timing diagnostics and repeatable responsiveness reports. M2.5 added per-voice modulation sources, typed control composition and five evolving reference instruments.
 
-The original specifications and DSP notebook remain historical engineering records. M2.6 added programmatic atomic instrument definitions and a stereo graph after voice summation. M2.7 added the preallocated fractional delay, Delay and Chorus. M2.8 adds an eight-line FDN reverb, diffusion, predelay, early reflections and mid/side Stereo Width in that same graph. The three new references are Velvet Circuit Chamber, Glass Tide Cathedral and Signal Drift Horizon; existing dry instruments and preset behavior are preserved.
+The original specifications and DSP notebook remain historical engineering records. M2.6 added programmatic atomic instrument definitions and a stereo graph after voice summation. M2.7 added the preallocated fractional delay, Delay and Chorus. M2.8 adds an eight-line FDN reverb, diffusion, predelay, early reflections and mid/side Stereo Width in that same graph. M2.8.1 hardens callback safety, parameter scheduling and persistence, panic and transitions, master gain ownership, negotiated sample-rate behavior, input validation and runtime diagnostics without adding musical features. The three M2.8 references are Velvet Circuit Chamber, Glass Tide Cathedral and Signal Drift Horizon; existing dry instruments and preset behavior are preserved.
+
+The callback ownership, panic/reset, transition, parameter, output and timing contracts are documented in [runtime contracts](docs/architecture/runtime-contracts.md); M2.8.1 corrective evidence and unresolved findings are tracked in the [findings register](docs/reviews/m2.8.1-findings.md).
 
 Build prerequisites are Rust 1.100.1 (pinned in `rust-toolchain.toml`), Cargo, `make`, and macOS command line tools required by CPAL. Cargo.lock pins resolved dependency versions.
 
@@ -103,6 +105,7 @@ The library exposes typed voice/stereo graph definitions, deterministic compilat
 | M2.6 | Instrument-level stereo effects architecture |
 | M2.7 | Time-domain effects (delay, chorus) |
 | M2.8 | Reverb and spatial processing |
+| M2.8.1 | Corrective runtime hardening |
 | M2.9 | Dynamics and tonal processing |
 | M3.0 | Named instrument composition |
 | M3.1 | Declarative instrument definitions |
@@ -124,6 +127,7 @@ Reference instruments are delivered incrementally with musical milestones; the f
 - [M2.6 stereo graph DSP and performance notes](docs/dsp/rust-m2.6.md)
 - [M2.7 delay-line, delay, chorus and performance notes](docs/dsp/rust-m2.7.md)
 - [M2.8 reverb, diffusion, Stereo Width and performance notes](docs/dsp/rust-m2.8.md)
+- [M2.8.1 runtime correctness and performance results](docs/engineering/rust-m2.8.1.md)
 - [All-pass diffusion](docs/dsp/diffusion.md)
 - [FDN reverb](docs/dsp/reverb.md)
 - [Stereo Width](docs/dsp/stereo-width.md)

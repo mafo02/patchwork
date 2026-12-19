@@ -124,6 +124,7 @@ pub struct EnvironmentReport {
 
 #[derive(Serialize)]
 pub struct ConfigurationReport {
+    pub build_profile: &'static str,
     pub sample_rate_hz: u32,
     pub channels: u8,
     pub sample_format: &'static str,
@@ -142,11 +143,18 @@ pub struct WorkloadReport {
     pub delay_history_prepopulated: bool,
     pub reverb_history_prepopulated: bool,
     pub maximum_delay_capacity_seconds: Option<f32>,
+    pub effect_scenario: &'static str,
+    pub effect_configuration: String,
+    pub selected_effect_runtime_bytes: usize,
 }
 
 #[derive(Serialize)]
 pub struct CommandCounts {
     pub published: u64,
+    pub timing_eligible: u64,
+    pub timings_recorded: u64,
+    pub timing_drops: u64,
+    pub commands_without_timing: u64,
     pub applied: u64,
     pub rejected: u64,
     pub invalidated_by_panic: u64,
@@ -259,6 +267,11 @@ pub fn run_response_benchmark(
     json_output: Option<&std::path::Path>,
     populate_delay_history: bool,
 ) -> Result<ResponseReport, String> {
+    if cfg!(debug_assertions) {
+        eprintln!(
+            "warning: response benchmark is running a debug build; compare only with the same profile"
+        );
+    }
     if let Some(frames) = requested_buffer_frames
         && ![64, 128, 256, 512].contains(&frames)
     {
@@ -300,12 +313,16 @@ pub fn run_response_benchmark(
         .unwrap_or((false, false));
     let delay_history_prepopulated = populate_delay_history && has_delay;
     let reverb_history_prepopulated = populate_delay_history && has_reverb;
+    if populate_delay_history && !has_delay && !has_reverb {
+        return Err("--populate-delay-history requires a Delay or Reverb module".into());
+    }
     let (names, mut engines) = prepare_instrument_bank(
         &preset,
         RESPONSE_SAMPLE_RATE as f32,
         0.7,
         populate_delay_history.then_some(instrument_name),
     )?;
+    let selected_effect_runtime_bytes = engines[selected].stereo_effect_memory_bytes();
     if populate_delay_history {
         if patchwork::graph::stereo_effect_graph(instrument_name).is_none() {
             return Err("--populate-delay-history requires an effect instrument".into());
@@ -350,6 +367,7 @@ pub fn run_response_benchmark(
             json_output,
             delay_history_prepopulated,
             reverb_history_prepopulated,
+            selected_effect_runtime_bytes,
         );
     }
 
@@ -379,12 +397,24 @@ pub fn run_response_benchmark(
     } else {
         None
     };
+    let termination_deadline = measurement_end + settle + Duration::from_secs(5);
 
     while next_stimulus < stimuli.len()
         || Instant::now() < measurement_end
         || rendered_tail_frames < settle_frames
     {
         let now = Instant::now();
+        if now >= termination_deadline && next_stimulus == stimuli.len() {
+            let accounted = timings.len() as u64 + client.timing_drops();
+            if accounted < published {
+                return Err(format!(
+                    "response benchmark timed out: timing-eligible={published}, recorded={}, dropped={}, missing={}",
+                    timings.len(),
+                    client.timing_drops(),
+                    published.saturating_sub(accounted)
+                ));
+            }
+        }
         if next_stimulus < stimuli.len() && now >= start + stimuli[next_stimulus].at {
             client.mark_input_received();
             if client.publish(stimuli[next_stimulus].command) {
@@ -419,8 +449,8 @@ pub fn run_response_benchmark(
         let now = Instant::now();
         if now >= next_callback {
             let callback_start = Instant::now();
-            let all_commands_applied = timings.len() as u64 + client.timing_drops() >= published;
             audio.process(&mut output);
+            std::hint::black_box(&output);
             let elapsed = callback_start.elapsed().as_nanos().min(u64::MAX as u128) as u64;
             callback_samples.record(simulated_frames, elapsed);
             next_callback += period;
@@ -428,6 +458,7 @@ pub fn run_response_benchmark(
             while let Some(timing) = client.pop_timing() {
                 timings.push(timing);
             }
+            let all_commands_applied = timings.len() as u64 + client.timing_drops() >= published;
             if callback_start >= measurement_end
                 && next_stimulus == stimuli.len()
                 && all_commands_applied
@@ -443,7 +474,12 @@ pub fn run_response_benchmark(
         }
     }
 
-    let counts = count_outcomes(&timings, published, publication_failures);
+    let counts = count_outcomes(
+        &timings,
+        published,
+        publication_failures,
+        client.timing_drops(),
+    );
     let latency = latency_report(&timings, client.timing_drops());
     let stats = audio.output_statistics();
     let audio_report = AudioReport {
@@ -476,6 +512,7 @@ pub fn run_response_benchmark(
         delay_history_prepopulated,
         reverb_history_prepopulated,
         delay_history_prepopulated.then_some(2.0),
+        selected_effect_runtime_bytes,
     );
     output_report(&report, json_output)?;
     Ok(report)
@@ -672,6 +709,7 @@ fn saturation_report(
     json_output: Option<&std::path::Path>,
     delay_history_prepopulated: bool,
     reverb_history_prepopulated: bool,
+    selected_effect_runtime_bytes: usize,
 ) -> Result<ResponseReport, String> {
     let start = Instant::now();
     let mut published = 0_u64;
@@ -696,6 +734,7 @@ fn saturation_report(
     for _ in 0..=COMMAND_CAPACITY / patchwork::audition::MAX_COMMANDS_PER_CALLBACK {
         let before = Instant::now();
         audio.process(&mut output);
+        std::hint::black_box(&output);
         callbacks.record(
             simulated_frames,
             before.elapsed().as_nanos().min(u64::MAX as u128) as u64,
@@ -712,6 +751,7 @@ fn saturation_report(
     published += u64::from(recovered);
     let before = Instant::now();
     audio.process(&mut output);
+    std::hint::black_box(&output);
     callbacks.record(
         simulated_frames,
         before.elapsed().as_nanos().min(u64::MAX as u128) as u64,
@@ -719,6 +759,7 @@ fn saturation_report(
     while let Some(timing) = client.pop_timing() {
         timings.push(timing);
     }
+    let recovered_after_panic = recovered && audio.active_voices() > 0;
     client.publish(RealtimeCommandKind::AllNotesOff);
     for _ in 0..2 {
         audio.process(&mut output);
@@ -726,7 +767,12 @@ fn saturation_report(
             timings.push(timing);
         }
     }
-    let counts = count_outcomes(&timings, published, publication_failures);
+    let counts = count_outcomes(
+        &timings,
+        published,
+        publication_failures,
+        client.timing_drops(),
+    );
     let latency = latency_report(&timings, client.timing_drops());
     let stats = audio.output_statistics();
     let report = make_report(
@@ -752,11 +798,12 @@ fn saturation_report(
             nonfinite_samples: stats.nonfinite_samples,
             active_voices_at_end: audio.active_voices(),
             held_voices_at_end: audio.held_voices(),
-            recovered_after_panic: Some(recovered && audio.active_voices() == 0),
+            recovered_after_panic: Some(recovered_after_panic),
         },
         delay_history_prepopulated,
         reverb_history_prepopulated,
         (delay_history_prepopulated).then_some(2.0),
+        selected_effect_runtime_bytes,
     );
     output_report(&report, json_output)?;
     Ok(report)
@@ -766,9 +813,14 @@ fn count_outcomes(
     timings: &[CommandTiming],
     published: u64,
     publication_failures: u64,
+    timing_drops: u64,
 ) -> CommandCounts {
     CommandCounts {
         published,
+        timing_eligible: published,
+        timings_recorded: timings.len() as u64,
+        timing_drops,
+        commands_without_timing: published.saturating_sub(timings.len() as u64 + timing_drops),
         applied: timings
             .iter()
             .filter(|timing| timing.outcome == CommandOutcome::Applied)
@@ -881,6 +933,7 @@ fn make_report(
     delay_history_prepopulated: bool,
     reverb_history_prepopulated: bool,
     maximum_delay_capacity_seconds: Option<f32>,
+    selected_effect_runtime_bytes: usize,
 ) -> ResponseReport {
     ResponseReport {
         schema_version: 1,
@@ -894,6 +947,7 @@ fn make_report(
             working_tree_dirty: git_worktree_dirty(),
         },
         configuration: ConfigurationReport {
+            build_profile: if cfg!(debug_assertions) { "debug" } else { "release" },
             sample_rate_hz: RESPONSE_SAMPLE_RATE,
             channels: 2,
             sample_format: "f32",
@@ -910,6 +964,18 @@ fn make_report(
             delay_history_prepopulated,
             reverb_history_prepopulated,
             maximum_delay_capacity_seconds,
+            effect_scenario: if delay_history_prepopulated || reverb_history_prepopulated {
+                "maximum_effect_capacity_stress"
+            } else {
+                "musical_defaults"
+            },
+            effect_configuration: match (delay_history_prepopulated, reverb_history_prepopulated) {
+                (true, true) => "Delay max_seconds=2.0; Reverb room_size=2.0, rt60_seconds=12.0, diffusion=1.0, predelay_ms=150.0, early_late_balance=0.5, wet=1.0".into(),
+                (true, false) => "Delay max_seconds=2.0".into(),
+                (false, true) => "Reverb room_size=2.0, rt60_seconds=12.0, diffusion=1.0, predelay_ms=150.0, early_late_balance=0.5, wet=1.0".into(),
+                (false, false) => "unmodified reference-instrument effect parameters".into(),
+            },
+            selected_effect_runtime_bytes,
         },
         command_counts,
         latency_statistics,
@@ -927,7 +993,7 @@ fn make_report(
             "Input receipt is the benchmark stimulus timestamp, not physical keyboard actuation or terminal delivery.".into(),
             "Simulated buffer size is a callback cadence setting; it is not a negotiated hardware buffer.".into(),
             "Callback deadline exceedances in this harness do not establish device underruns.".into(),
-            "UI-pressure terminal rendering is performed on the stimulus thread, not a separate interactive UI thread.".into(),
+            "UI-pressure is a synchronous terminal stall-injection scenario on the stimulus thread, not measured production audio-thread UI contention.".into(),
         ],
     }
 }
@@ -969,10 +1035,11 @@ fn output_report(
 
 fn print_human(report: &ResponseReport) {
     println!(
-        "Response benchmark: {} | {} | {:.0} ms | paced callback simulation | {:?} frames requested / {} simulated",
+        "Response benchmark: {} | {} | {:.0} ms | {:?} build | paced callback simulation | {:?} frames requested / {} simulated",
         report.workload.name.as_str(),
         report.workload.instrument,
         report.workload.duration_ms,
+        report.configuration.build_profile,
         report.configuration.requested_buffer_frames,
         report.configuration.simulated_callback_frames,
     );
@@ -1012,12 +1079,16 @@ fn print_human(report: &ResponseReport) {
         report.latency_statistics.sample_count,
     );
     println!(
-        "commands published/applied/rejected/invalidated/dropped: {}/{}/{}/{}/{}; audio peak {:.4}, RMS {:.4}, clipping {}, nonfinite {}",
+        "commands published/applied/rejected/invalidated/publication-dropped: {}/{}/{}/{}/{}; timing eligible/recorded/dropped/missing: {}/{}/{}/{}; audio peak {:.4}, RMS {:.4}, clipping {}, nonfinite {}",
         report.command_counts.published,
         report.command_counts.applied,
         report.command_counts.rejected,
         report.command_counts.invalidated_by_panic,
         report.queue_statistics.command_publication_failures,
+        report.command_counts.timing_eligible,
+        report.command_counts.timings_recorded,
+        report.command_counts.timing_drops,
+        report.command_counts.commands_without_timing,
         report.audio_statistics.output_peak,
         report.audio_statistics.output_rms,
         report.audio_statistics.clipping_samples,
@@ -1081,6 +1152,32 @@ mod tests {
         assert_eq!(statistics(&[]).p99_us, None);
         assert_eq!(statistics(&[1_500]).p50_us, Some(1.5));
         assert_eq!(statistics(&[1_500]).max_us, Some(1.5));
+    }
+
+    #[test]
+    fn saturation_workload_accounts_for_all_notes_off_and_recovery() {
+        let report = run_response_benchmark(
+            ResponseWorkload::Saturation,
+            "glass-tide-cathedral",
+            Some(128),
+            1,
+            None,
+            true,
+        )
+        .unwrap();
+        assert!(report.audio_statistics.recovered_after_panic.unwrap());
+        assert_eq!(report.audio_statistics.active_voices_at_end, 0);
+        assert_eq!(
+            report.command_counts.timing_eligible,
+            report.command_counts.published
+        );
+        assert_eq!(report.command_counts.commands_without_timing, 0);
+        assert_eq!(report.command_counts.timing_drops, 0);
+        assert_eq!(
+            report.workload.effect_scenario,
+            "maximum_effect_capacity_stress"
+        );
+        assert!(report.workload.selected_effect_runtime_bytes > 0);
     }
 
     #[test]

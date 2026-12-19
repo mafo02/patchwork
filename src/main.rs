@@ -39,8 +39,12 @@ struct CallbackMetrics {
     frames: AtomicU64,
     min_frames: AtomicU64,
     max_frames: AtomicU64,
+    min_duration: AtomicU64,
     max_duration: AtomicU64,
     errors: AtomicU64,
+    invalid_buffers: AtomicU64,
+    rejected_events: AtomicU64,
+    render_errors: AtomicU64,
     output_peak: AtomicU32,
     pre_protection_peak: AtomicU32,
     post_effects_peak: AtomicU32,
@@ -52,7 +56,9 @@ struct CallbackMetrics {
     clipping_samples: AtomicU64,
     nonfinite_samples: AtomicU64,
     histogram: [AtomicU64; 1002],
+    histogram_overflow: AtomicU64,
 }
+const CALLBACK_ENERGY_SCALE: f64 = 2_147_483_648.0;
 fn dbfs(amplitude: f32) -> f32 {
     if amplitude <= 0.0 {
         f32::NEG_INFINITY
@@ -85,8 +91,12 @@ impl CallbackMetrics {
             frames: AtomicU64::new(0),
             min_frames: AtomicU64::new(u64::MAX),
             max_frames: AtomicU64::new(0),
+            min_duration: AtomicU64::new(u64::MAX),
             max_duration: AtomicU64::new(0),
             errors: AtomicU64::new(0),
+            invalid_buffers: AtomicU64::new(0),
+            rejected_events: AtomicU64::new(0),
+            render_errors: AtomicU64::new(0),
             output_peak: AtomicU32::new(0),
             pre_protection_peak: AtomicU32::new(0),
             post_effects_peak: AtomicU32::new(0),
@@ -98,6 +108,7 @@ impl CallbackMetrics {
             clipping_samples: AtomicU64::new(0),
             nonfinite_samples: AtomicU64::new(0),
             histogram: std::array::from_fn(|_| AtomicU64::new(0)),
+            histogram_overflow: AtomicU64::new(0),
         }
     }
     fn record(&self, elapsed: u64, frames: u64, rate: u32) {
@@ -106,23 +117,30 @@ impl CallbackMetrics {
         self.min_frames.fetch_min(frames, Ordering::Relaxed);
         self.max_frames.fetch_max(frames, Ordering::Relaxed);
         self.max_duration.fetch_max(elapsed, Ordering::Relaxed);
-        let deadline = frames.saturating_mul(1_000_000_000) / rate as u64;
+        self.min_duration.fetch_min(elapsed, Ordering::Relaxed);
+        let deadline = frames.saturating_mul(1_000_000_000) / rate.max(1) as u64;
         if elapsed > deadline {
             self.overruns.fetch_add(1, Ordering::Relaxed);
         }
-        self.histogram[((elapsed / 1000).min(1001)) as usize].fetch_add(1, Ordering::Relaxed);
+        if elapsed > 100_000_000 {
+            self.histogram_overflow.fetch_add(1, Ordering::Relaxed);
+        }
+        self.histogram[((elapsed / 100_000).min(1001)) as usize].fetch_add(1, Ordering::Relaxed);
     }
-    fn percentile(&self, q: f64) -> u64 {
+    fn percentile(&self, q: f64) -> Option<u64> {
         let calls = self.calls.load(Ordering::Relaxed);
+        if calls == 0 {
+            return None;
+        }
         let target = (calls as f64 * q).ceil() as u64;
         let mut total = 0;
         for (i, bucket) in self.histogram.iter().enumerate() {
             total += bucket.load(Ordering::Relaxed);
             if total >= target {
-                return i as u64 * 1000;
+                return (i < 1001).then_some((i as u64 + 1) * 100);
             }
         }
-        0
+        None
     }
     fn record_output(&self, output: &[f32], engine: &Engine) {
         let mut sum = 0.0_f64;
@@ -136,7 +154,7 @@ impl CallbackMetrics {
         self.output_peak
             .fetch_max(peak.to_bits(), Ordering::Relaxed);
         self.rms_sum
-            .fetch_add((sum * 1_000_000_000.0) as u64, Ordering::Relaxed);
+            .fetch_add((sum * CALLBACK_ENERGY_SCALE) as u64, Ordering::Relaxed);
         self.output_samples
             .fetch_add(output.len() as u64, Ordering::Relaxed);
         let stats = engine.output_statistics();
@@ -181,7 +199,7 @@ enum Command {
         wave: Option<String>,
         #[arg(long, default_value_t = 1.5)]
         seconds: f32,
-        #[arg(long, default_value_t = 500)]
+        #[arg(long, default_value_t = 500, value_parser = clap::value_parser!(u32).range(1..=60_000))]
         gate_ms: u32,
     },
     Render {
@@ -239,7 +257,7 @@ enum Command {
     Stress {
         #[arg(long, default_value = "foundation")]
         instrument: String,
-        #[arg(long, default_value_t = 600)]
+        #[arg(long, default_value_t = 600, value_parser = clap::value_parser!(u32).range(1..=3_600))]
         seconds: u32,
     },
     Audition {
@@ -577,14 +595,42 @@ fn validate_events(events: &[NoteEvent]) -> Result<(), String> {
     }
     Ok(())
 }
+
+fn rescale_events(
+    events: &[NoteEvent],
+    from_rate: u32,
+    to_rate: u32,
+) -> Result<Vec<NoteEvent>, String> {
+    if from_rate == 0 || to_rate == 0 {
+        return Err("sample rate must be nonzero".into());
+    }
+    events
+        .iter()
+        .map(|event| {
+            let scale = |frames: u64| -> Result<u64, String> {
+                let scaled =
+                    (frames as u128 * to_rate as u128 + from_rate as u128 / 2) / from_rate as u128;
+                u64::try_from(scaled).map_err(|_| "sample-time conversion overflow".into())
+            };
+            Ok(NoteEvent {
+                sample: scale(event.sample)?,
+                gate_frames: scale(event.gate_frames)?,
+                ..*event
+            })
+        })
+        .collect()
+}
 fn midi(s: &str) -> Result<u8, String> {
+    let s = s.trim();
+    if s.is_empty() || !s.is_ascii() {
+        return Err("note must be an ASCII MIDI number or note name".into());
+    }
     if let Ok(n) = s.parse::<u8>() {
         if n <= 127 {
             return Ok(n);
         }
         return Err("MIDI note must be 0..127".into());
     }
-    let s = s.trim();
     let (name, oct) = s.split_at(1);
     let sem = match name.to_ascii_uppercase().as_str() {
         "C" => 0,
@@ -623,6 +669,14 @@ fn wave(s: &str) -> Result<Wave, String> {
 }
 fn load_preset(name: Option<String>) -> Result<Preset, String> {
     if let Some(n) = name {
+        if n.is_empty()
+            || n.len() > 40
+            || !n
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        {
+            return Err("invalid preset identifier; expected [a-zA-Z0-9_-]{1,40}".into());
+        }
         let path = PathBuf::from("presets").join(format!("{n}.json"));
         let path = if path.exists() {
             path
@@ -635,7 +689,8 @@ fn load_preset(name: Option<String>) -> Result<Preset, String> {
                 });
             root.join(format!("{n}.json"))
         };
-        let data = fs::read_to_string(path).map_err(|e| e.to_string())?;
+        let data = fs::read_to_string(&path)
+            .map_err(|e| format!("cannot read preset {}: {e}", path.display()))?;
         let p: Preset = serde_json::from_str(&data).map_err(|e| e.to_string())?;
         p.validate()?;
         Ok(p)
@@ -832,6 +887,9 @@ fn material(
     if let Some(d) = d {
         return demo(&d, sr);
     }
+    if gate == 0 {
+        return Err("note gate duration must be at least one millisecond".into());
+    }
     let list = notes.or(note).ok_or("provide --note, --notes, or --demo")?;
     let parsed = list.split(',').map(midi).collect::<Result<Vec<_>, _>>()?;
     Ok((
@@ -852,6 +910,21 @@ struct RenderConfig<'a> {
     instrument: &'a str,
     volume: f32,
     demo_name: Option<&'a str>,
+}
+
+const MAX_OFFLINE_RENDER_FRAMES: usize = 16_777_216;
+
+fn checked_render_frames(sample_rate: u32, seconds: f32) -> Result<usize, String> {
+    if !(8_000..=384_000).contains(&sample_rate) || !seconds.is_finite() || seconds <= 0.0 {
+        return Err("render requires a supported sample rate and finite positive duration".into());
+    }
+    let frames = (seconds as f64 * sample_rate as f64).ceil();
+    if frames > MAX_OFFLINE_RENDER_FRAMES as f64 {
+        return Err(format!(
+            "render exceeds {MAX_OFFLINE_RENDER_FRAMES} frames (bounded output allocation)"
+        ));
+    }
+    Ok(frames as usize)
 }
 
 fn combine_render_statistics(
@@ -894,9 +967,10 @@ fn render(
     p: Preset,
     config: RenderConfig<'_>,
 ) -> Result<(), String> {
+    let total_frames = checked_render_frames(sr, seconds)?;
     p.validate()?;
     let (data, stats) = if let Some((effects, _)) = comparison_effects(config.demo_name) {
-        let section_frames = (seconds * sr as f32 / effects.len() as f32) as usize;
+        let section_frames = total_frames / effects.len();
         let voice_instrument = if config.instrument == "baseline" {
             "velvet-circuit"
         } else {
@@ -918,7 +992,7 @@ fn render(
     } else {
         let mut engine = make_engine(sr, p, config.instrument, config.volume, config.demo_name)?;
         schedule_demo_parameters(&mut engine, config.demo_name, sr, config.instrument)?;
-        let mut data = vec![0f32; (seconds * sr as f32) as usize * 2];
+        let mut data = vec![0f32; total_frames * 2];
         render_events(&mut engine, &mut data, events, 256)?;
         let stats = engine.output_statistics();
         (data, stats)
@@ -947,6 +1021,9 @@ fn play(
     demo_name: Option<&str>,
 ) -> Result<(), String> {
     validate_events(&events)?;
+    if !seconds.is_finite() || !(0.1..=3_600.0).contains(&seconds) {
+        return Err("playback duration must be finite and in 0.1..=3600 seconds".into());
+    }
     if !volume.is_finite() || !(0.0..=1.0).contains(&volume) {
         return Err("master volume must be finite and in 0..=1".into());
     }
@@ -991,6 +1068,7 @@ fn play(
     }
     let mut engine = make_engine(rate, p, instrument, volume, demo_name)?;
     schedule_demo_parameters(&mut engine, demo_name, rate, instrument)?;
+    let events = rescale_events(&events, sr, rate)?;
     let mut event_index = 0usize;
     let metrics = Arc::new(CallbackMetrics::new());
     let callback_metrics = metrics.clone();
@@ -1001,35 +1079,64 @@ fn play(
             move |out: &mut [f32], _| {
                 let start = Instant::now();
                 let frames = out.len() / 2;
-                let mut written = 0;
-                while written < frames {
-                    while event_index < events.len()
-                        && events[event_index].sample <= engine.sample_clock()
-                    {
-                        let event = events[event_index];
-                        if event.on {
-                            let _ = engine.note_on_velocity(
-                                event.note,
-                                event.velocity,
-                                (event.gate_frames > 0).then_some(event.gate_frames),
-                            );
-                        } else {
-                            engine.note_off(event.note);
+                if !out.len().is_multiple_of(2) {
+                    out.fill(0.0);
+                    callback_metrics
+                        .invalid_buffers
+                        .fetch_add(1, Ordering::Relaxed);
+                } else {
+                    let mut written = 0;
+                    while written < frames {
+                        while event_index < events.len()
+                            && events[event_index].sample <= engine.sample_clock()
+                        {
+                            let event = events[event_index];
+                            if event.on {
+                                let gate = (event.gate_frames > 0).then_some(event.gate_frames);
+                                let valid = event.note <= 127
+                                    && event.velocity.is_finite()
+                                    && (0.0..=1.0).contains(&event.velocity)
+                                    && gate.is_none_or(|duration| {
+                                        duration > 0
+                                            && engine.sample_clock().checked_add(duration).is_some()
+                                    });
+                                if !valid
+                                    || engine
+                                        .note_on_velocity(event.note, event.velocity, gate)
+                                        .is_err()
+                                {
+                                    callback_metrics
+                                        .rejected_events
+                                        .fetch_add(1, Ordering::Relaxed);
+                                }
+                            } else {
+                                if event.note <= 127 {
+                                    engine.note_off(event.note);
+                                } else {
+                                    callback_metrics
+                                        .rejected_events
+                                        .fetch_add(1, Ordering::Relaxed);
+                                }
+                            }
+                            event_index += 1;
                         }
-                        event_index += 1;
+                        let waiting = events.get(event_index).map_or(frames - written, |event| {
+                            event.sample.saturating_sub(engine.sample_clock()) as usize
+                        });
+                        let count = (frames - written).min(waiting.max(1));
+                        if engine
+                            .render(&mut out[written * 2..(written + count) * 2])
+                            .is_err()
+                        {
+                            out.fill(0.0);
+                            callback_metrics
+                                .render_errors
+                                .fetch_add(1, Ordering::Relaxed);
+                            engine.panic_immediate();
+                            break;
+                        }
+                        written += count;
                     }
-                    let waiting = events.get(event_index).map_or(frames - written, |event| {
-                        event.sample.saturating_sub(engine.sample_clock()) as usize
-                    });
-                    let count = (frames - written).min(waiting.max(1));
-                    if engine
-                        .render(&mut out[written * 2..(written + count) * 2])
-                        .is_err()
-                    {
-                        out.fill(0.0);
-                        return;
-                    }
-                    written += count;
                 }
                 callback_metrics.record_output(out, &engine);
                 callback_metrics.record(
@@ -1040,7 +1147,7 @@ fn play(
             },
             move |err| {
                 error_metrics.errors.fetch_add(1, Ordering::Relaxed);
-                eprintln!("audio stream error: {err}")
+                let _ = err;
             },
             None,
         )
@@ -1058,11 +1165,13 @@ fn play(
     let rms = if output_samples == 0 {
         0.0
     } else {
-        (metrics.rms_sum.load(Ordering::Relaxed) as f64 / 1_000_000_000.0 / output_samples as f64)
+        (metrics.rms_sum.load(Ordering::Relaxed) as f64
+            / CALLBACK_ENERGY_SCALE
+            / output_samples as f64)
             .sqrt() as f32
     };
     println!(
-        "Session: {:.2}s, callbacks={calls}, frames min/avg/max={}/{}/{} p50/p99/max={}us/{}us/{}us overruns={} device_errors={} event_drops=0",
+        "Session: {:.2}s, callbacks={calls}, rate={rate}Hz, frames min/avg/max={}/{}/{} budget_avg={:.2}us duration min/p50/p99/max={:?}/{:?}/{:?}/{}us histogram_overflow={} overruns={} device_errors={} invalid_buffers={} rejected_events={} render_errors={}",
         elapsed,
         metrics.min_frames.load(Ordering::Relaxed),
         metrics
@@ -1071,11 +1180,23 @@ fn play(
             .checked_div(calls)
             .unwrap_or(0),
         metrics.max_frames.load(Ordering::Relaxed),
-        metrics.percentile(0.50) / 1000,
-        metrics.percentile(0.99) / 1000,
+        metrics
+            .frames
+            .load(Ordering::Relaxed)
+            .checked_div(calls)
+            .unwrap_or(0) as f64
+            * 1_000_000.0
+            / rate.max(1) as f64,
+        (calls > 0).then(|| metrics.min_duration.load(Ordering::Relaxed) as f64 / 1000.0),
+        metrics.percentile(0.50),
+        metrics.percentile(0.99),
         metrics.max_duration.load(Ordering::Relaxed) / 1000,
+        metrics.histogram_overflow.load(Ordering::Relaxed),
         metrics.overruns.load(Ordering::Relaxed),
-        metrics.errors.load(Ordering::Relaxed)
+        metrics.errors.load(Ordering::Relaxed),
+        metrics.invalid_buffers.load(Ordering::Relaxed),
+        metrics.rejected_events.load(Ordering::Relaxed),
+        metrics.render_errors.load(Ordering::Relaxed),
     );
     println!(
         "Output: volume={volume:.3} peak={:.5} ({:.2} dBFS) RMS={rms:.5} ({:.2} dBFS) voice_peak={:.5} instrument_voice_peak={:.5} polyphonic_peak={:.5} post_effects_pre_master_peak={:.5} pre_protection_peak={:.5} clipped_samples={} nonfinite_samples={}",
@@ -1235,7 +1356,7 @@ fn run_reverb_analysis() -> Result<(), String> {
         integrated_decay_rt60(&output, sample_rate, Some(4_000.0)),
     );
     println!(
-        "Reset characterization: 960 timed resets per size; all delay histories are re-populated to the maximum line length before each reset batch."
+        "Reset characterization: separate empty, populated and maximum-populated histories; excitation is outside timed reset intervals."
     );
     for (name, config) in [
         (
@@ -1271,12 +1392,33 @@ fn run_reverb_analysis() -> Result<(), String> {
         let mut reverbs = (0..INSTANCES)
             .map(|_| Reverb::new(config, sample_rate))
             .collect::<Result<Vec<_>, _>>()?;
+        // Empty-state reset: no excitation occurs inside the timed interval.
+        let empty_start = Instant::now();
+        for _ in 0..BATCHES {
+            for reverb in &mut reverbs {
+                reverb.reset();
+                std::hint::black_box(&*reverb);
+            }
+        }
+        let empty_elapsed = empty_start.elapsed();
+        println!(
+            "Reverb reset: {name}-empty delay_bytes={} calls={} elapsed={:.6}s ns_per_reset={:.1}",
+            config.delay_storage_bytes(sample_rate)?,
+            INSTANCES * BATCHES,
+            empty_elapsed.as_secs_f64(),
+            empty_elapsed.as_secs_f64() * 1.0e9 / (INSTANCES * BATCHES) as f64,
+        );
+
         let mut measured_reset_time = Duration::ZERO;
+        let mut verified_history_peak = 0.0_f32;
         for _ in 0..BATCHES {
             for frame in 0..HISTORY_FRAMES {
                 let sample = if frame % 2 == 0 { 0.25 } else { -0.25 };
                 for reverb in &mut reverbs {
-                    reverb.process_frame((sample, -sample * 0.71));
+                    let output = reverb.process_frame((sample, -sample * 0.71));
+                    verified_history_peak = verified_history_peak
+                        .max(output.0.abs())
+                        .max(output.1.abs());
                 }
             }
             let start = Instant::now();
@@ -1286,10 +1428,15 @@ fn run_reverb_analysis() -> Result<(), String> {
             }
             measured_reset_time += start.elapsed();
         }
+        if verified_history_peak <= 0.0 {
+            return Err(format!(
+                "{name} reset workload failed to excite the reverb network"
+            ));
+        }
         let reset_calls = INSTANCES * BATCHES;
         let elapsed = measured_reset_time.as_secs_f64();
         println!(
-            "Reverb reset: {name} delay_bytes={} calls={reset_calls} history_frames_per_batch={HISTORY_FRAMES} elapsed={elapsed:.6}s ns_per_reset={:.1}",
+            "Reverb reset: {name}-populated delay_bytes={} calls={reset_calls} history_frames_per_batch={HISTORY_FRAMES} verified_output_peak={verified_history_peak:.6} elapsed={elapsed:.6}s ns_per_reset={:.1}",
             config.delay_storage_bytes(sample_rate)?,
             elapsed * 1.0e9 / reset_calls as f64,
         );
@@ -1759,7 +1906,81 @@ fn main() {
 
 #[cfg(test)]
 mod demo_tests {
-    use super::{comparison_effects, demo, make_engine};
+    use super::{
+        CallbackMetrics, checked_render_frames, comparison_effects, demo, load_preset, make_engine,
+        midi, rescale_events,
+    };
+    use patchwork::NoteEvent;
+
+    #[test]
+    fn callback_histogram_reports_bounded_percentiles_and_empty_state() {
+        let metrics = CallbackMetrics::new();
+        assert_eq!(metrics.percentile(0.50), None);
+        for duration in [
+            100_000,
+            999_000,
+            1_000_000,
+            1_001_000,
+            2_667_000,
+            5_333_000,
+            10_667_000,
+            25_000_000,
+            100_000_000,
+            100_100_000,
+        ] {
+            metrics.record(duration, 128, 48_000);
+        }
+        assert_eq!(metrics.percentile(0.50), Some(2_700));
+        assert_eq!(metrics.percentile(0.90), Some(100_100));
+        assert_eq!(metrics.percentile(1.0), None);
+        assert_eq!(
+            metrics
+                .histogram_overflow
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            metrics
+                .max_duration
+                .load(std::sync::atomic::Ordering::Relaxed),
+            100_100_000
+        );
+    }
+
+    #[test]
+    fn external_identifiers_notes_durations_and_event_scaling_are_checked() {
+        assert_eq!(midi(" A4 ").unwrap(), 69);
+        assert_eq!(midi("C-1").unwrap(), 0);
+        assert_eq!(midi("G9").unwrap(), 127);
+        for value in ["", " ", "C##4", "C100", "128", "é4", "🪕", "/etc/passwd"] {
+            assert!(midi(value).is_err(), "accepted malformed note {value:?}");
+        }
+        for value in ["../escape", "", "a/b", "a\\b", "é", "x".repeat(41).as_str()] {
+            assert!(
+                load_preset(Some(value.into())).is_err(),
+                "accepted preset id {value:?}"
+            );
+        }
+        assert_eq!(checked_render_frames(48_000, 1.5).unwrap(), 72_000);
+        for (rate, seconds) in [
+            (0, 1.0),
+            (48_000, f32::NAN),
+            (48_000, f32::INFINITY),
+            (384_000, 1000.0),
+        ] {
+            assert!(checked_render_frames(rate, seconds).is_err());
+        }
+        let events = [NoteEvent {
+            sample: 44_100,
+            note: 60,
+            on: true,
+            velocity: 0.8,
+            gate_frames: 22_050,
+        }];
+        let scaled = rescale_events(&events, 44_100, 48_000).unwrap();
+        assert_eq!(scaled[0].sample, 48_000);
+        assert_eq!(scaled[0].gate_frames, 24_000);
+    }
 
     #[test]
     fn ping_pong_and_modulated_delay_demonstrations_have_distinct_phrasing() {

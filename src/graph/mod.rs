@@ -2793,6 +2793,36 @@ pub fn cutoff_sweep_graph(preset: &crate::Preset, resonance: f32) -> GraphDef {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sample_rate_preparation_scales_fades_and_smoothing_from_48khz() {
+        let compiled = baseline_graph(&crate::Preset::default()).compile().unwrap();
+        let at_48k = GraphEngine::from_graph(48_000.0, compiled.clone(), 1.0).unwrap();
+        let at_96k = GraphEngine::from_graph(96_000.0, compiled.clone(), 1.0).unwrap();
+        let at_16k = GraphEngine::from_graph(16_000.0, compiled, 1.0).unwrap();
+        assert_eq!(at_48k.voice_fade_frames, 64);
+        assert_eq!(at_96k.voice_fade_frames, 128);
+        assert_eq!(at_16k.voice_fade_frames, 21);
+        assert!((sample_rate_adjusted_smoothing(0.002, 48_000.0) - 0.002).abs() < 1e-6);
+        let doubled = sample_rate_adjusted_smoothing(0.002, 96_000.0);
+        assert!(((1.0 - doubled).powf(2.0) - 0.998).abs() < 1e-6);
+        assert!(
+            GraphEngine::from_graph(
+                7_999.0,
+                baseline_graph(&crate::Preset::default()).compile().unwrap(),
+                1.0
+            )
+            .is_err()
+        );
+        assert!(
+            GraphEngine::from_graph(
+                384_001.0,
+                baseline_graph(&crate::Preset::default()).compile().unwrap(),
+                1.0
+            )
+            .is_err()
+        );
+    }
     #[test]
     fn baseline_compiles_with_stable_order() {
         let graph = baseline_graph(&crate::Preset::default()).compile().unwrap();
@@ -2906,9 +2936,11 @@ pub struct GraphInstance {
     note_off: bool,
     voice_id: u64,
     nonfinite_values: u64,
+    pitch_smoothing: f32,
+    pulse_smoothing: f32,
 }
 impl GraphInstance {
-    pub fn new(graph: std::sync::Arc<CompiledGraph>, voice_id: u64) -> Self {
+    pub(crate) fn new(graph: std::sync::Arc<CompiledGraph>, voice_id: u64) -> Self {
         let n = graph.modules.len();
         let parameters = graph.modules.iter().map(|m| m.kind.clone()).collect();
         let mut instance = Self {
@@ -2923,9 +2955,15 @@ impl GraphInstance {
             note_off: false,
             voice_id,
             nonfinite_values: 0,
+            pitch_smoothing: 0.002,
+            pulse_smoothing: 0.001,
         };
         instance.reset();
         instance
+    }
+    pub(crate) fn prepare_sample_rate(&mut self, sample_rate: f32) {
+        self.pitch_smoothing = sample_rate_adjusted_smoothing(0.002, sample_rate);
+        self.pulse_smoothing = sample_rate_adjusted_smoothing(0.001, sample_rate);
     }
     pub fn reset(&mut self) {
         self.values.fill(ModuleSignal::default());
@@ -2968,7 +3006,96 @@ impl GraphInstance {
     }
     fn restore_parameters(&mut self) {
         for (i, module) in self.graph.modules.iter().enumerate() {
-            self.parameters[i] = module.kind.clone();
+            // Runtime and definition module shapes are identical. Copy values
+            // into their already prepared storage so reset/panic cannot clone
+            // the mixer vectors on a callback-reachable path.
+            match (&mut self.parameters[i], &module.kind) {
+                (
+                    ModuleKind::Oscillator {
+                        waveform: a,
+                        mode: b,
+                        coarse_semitones: c,
+                        fine_cents: d,
+                        pulse_width: e,
+                    },
+                    ModuleKind::Oscillator {
+                        waveform,
+                        mode,
+                        coarse_semitones,
+                        fine_cents,
+                        pulse_width,
+                    },
+                ) => {
+                    *a = *waveform;
+                    *b = *mode;
+                    *c = *coarse_semitones;
+                    *d = *fine_cents;
+                    *e = *pulse_width;
+                }
+                (
+                    ModuleKind::Adsr {
+                        attack: a,
+                        decay: b,
+                        sustain: c,
+                        release: d,
+                    },
+                    ModuleKind::Adsr {
+                        attack,
+                        decay,
+                        sustain,
+                        release,
+                    },
+                ) => {
+                    *a = *attack;
+                    *b = *decay;
+                    *c = *sustain;
+                    *d = *release;
+                }
+                (ModuleKind::Constant { value: a, .. }, ModuleKind::Constant { value, .. }) => {
+                    *a = *value
+                }
+                (ModuleKind::Mixer { gains: a }, ModuleKind::Mixer { gains })
+                | (
+                    ModuleKind::ControlMixer { gains: a, .. },
+                    ModuleKind::ControlMixer { gains, .. },
+                ) => a.copy_from_slice(gains),
+                (ModuleKind::Amplifier { fixed_gain: a }, ModuleKind::Amplifier { fixed_gain }) => {
+                    *a = *fixed_gain
+                }
+                (ModuleKind::Noise { amplitude: a, .. }, ModuleKind::Noise { amplitude, .. }) => {
+                    *a = *amplitude
+                }
+                (
+                    ModuleKind::Filter {
+                        cutoff_hz: a,
+                        resonance: b,
+                        output_gain: c,
+                        ..
+                    },
+                    ModuleKind::Filter {
+                        cutoff_hz,
+                        resonance,
+                        output_gain,
+                        ..
+                    },
+                ) => {
+                    *a = *cutoff_hz;
+                    *b = *resonance;
+                    *c = *output_gain;
+                }
+                (
+                    ModuleKind::ControlScale {
+                        scale: a,
+                        offset: b,
+                        ..
+                    },
+                    ModuleKind::ControlScale { scale, offset, .. },
+                ) => {
+                    *a = *scale;
+                    *b = *offset;
+                }
+                _ => {}
+            }
         }
     }
     pub fn note_on(&mut self, hz: f32, velocity: f32) {
@@ -3054,7 +3181,7 @@ impl GraphInstance {
                     if frequency_is_modulated {
                         state.hz = target;
                     } else {
-                        state.hz += (target - state.hz) * 0.002;
+                        state.hz += (target - state.hz) * self.pitch_smoothing;
                     }
                     let width_target = inputs[1]
                         .map_or(*pulse_width, |src| self.values[src.module].get(src.port))
@@ -3062,7 +3189,7 @@ impl GraphInstance {
                     if inputs[1].is_some() {
                         state.pulse = width_target;
                     } else {
-                        state.pulse += (width_target - state.pulse) * 0.001;
+                        state.pulse += (width_target - state.pulse) * self.pulse_smoothing;
                     }
                     let dt = (state.hz as f64 / sample_rate as f64).clamp(0., 0.499);
                     let current =
@@ -3199,7 +3326,11 @@ impl GraphInstance {
                     };
                 }
                 ModuleKind::SampleHold { rate_hz, .. } => {
-                    let input = self.input(index, 0);
+                    let mut input = self.input(index, 0);
+                    if !input.is_finite() {
+                        input = 0.0;
+                        self.nonfinite_values = self.nonfinite_values.saturating_add(1);
+                    }
                     let state = &mut self.states[index];
                     if !state.started {
                         state.hz = input;
@@ -3278,6 +3409,10 @@ fn derive_noise_seed(seed: u64, module_id: &str, voice_id: u64) -> u64 {
     }
 }
 
+fn sample_rate_adjusted_smoothing(reference: f32, sample_rate: f32) -> f32 {
+    1.0 - (1.0 - reference).powf(48_000.0 / sample_rate)
+}
+
 #[derive(Clone, Copy)]
 struct VoiceSlot {
     note: i16,
@@ -3303,6 +3438,7 @@ impl Default for VoiceSlot {
 }
 pub struct GraphEngine {
     sample_rate: f32,
+    voice_fade_frames: u32,
     graph: std::sync::Arc<CompiledGraph>,
     cutoff_lookup: Option<crate::dsp::filter::CutoffLookup>,
     voices: Vec<(VoiceSlot, GraphInstance)>,
@@ -3326,7 +3462,7 @@ impl GraphEngine {
         master_gain: f32,
     ) -> Result<Self, String> {
         if !sample_rate.is_finite()
-            || sample_rate < 8000.
+            || !(8000.0..=384000.0).contains(&sample_rate)
             || !master_gain.is_finite()
             || !(0.0..=1.0).contains(&master_gain)
         {
@@ -3341,13 +3477,13 @@ impl GraphEngine {
             .transpose()?;
         let mut voices = Vec::with_capacity(MAX_VOICES);
         for voice_id in 0..MAX_VOICES {
-            voices.push((
-                VoiceSlot::default(),
-                GraphInstance::new(graph.clone(), voice_id as u64),
-            ))
+            let mut instance = GraphInstance::new(graph.clone(), voice_id as u64);
+            instance.prepare_sample_rate(sample_rate);
+            voices.push((VoiceSlot::default(), instance));
         }
         Ok(Self {
             sample_rate,
+            voice_fade_frames: ((64.0_f64 * sample_rate as f64 / 48_000.0).round() as u32).max(1),
             graph,
             cutoff_lookup,
             voices,
@@ -3459,9 +3595,6 @@ impl GraphEngine {
         if sample < self.clock {
             return Err("parameter event is in the past".into());
         }
-        if self.parameters.len() >= MAX_PARAMETER_EVENTS {
-            return Err("parameter event capacity exceeded".into());
-        }
         let module = self
             .graph
             .modules
@@ -3526,9 +3659,23 @@ impl GraphEngine {
         if !valid {
             return Err(format!("invalid update {update:?} for module {module_id}"));
         }
+        if self.parameters.len() - self.parameter_cursor >= MAX_PARAMETER_EVENTS {
+            return Err("parameter event capacity exceeded".into());
+        }
+        // Reclaim already applied entries before insertion. The Vec was
+        // reserved at engine preparation and never grows in runtime use.
+        if self.parameter_cursor > 0 {
+            let pending = self.parameters.len() - self.parameter_cursor;
+            self.parameters.copy_within(self.parameter_cursor.., 0);
+            self.parameters.truncate(pending);
+            self.parameter_cursor = 0;
+        }
         let at = self
             .parameters
             .partition_point(|event| event.sample <= sample);
+        if self.parameters.len() == self.parameters.capacity() {
+            return Err("parameter event capacity exceeded".into());
+        }
         self.parameters.insert(
             at,
             ScheduledParameter {
@@ -3553,6 +3700,9 @@ impl GraphEngine {
         }
         if !velocity.is_finite() || !(0.0..=1.0).contains(&velocity) {
             return Err("velocity must be finite and in 0..=1".into());
+        }
+        if gate == Some(0) {
+            return Err("triggered note gate must be at least one frame".into());
         }
         if gate.is_some_and(|frames| self.clock.checked_add(frames).is_none()) {
             return Err("gate deadline overflow".into());
@@ -3587,7 +3737,7 @@ impl GraphEngine {
         let (slot, instance) = &mut self.voices[idx];
         if slot.note >= 0 {
             slot.fade_from = slot.last;
-            slot.fade = 64;
+            slot.fade = self.voice_fade_frames;
         } else {
             slot.fade = 0;
         }
@@ -3610,6 +3760,10 @@ impl GraphEngine {
         }
     }
     pub fn panic(&mut self) {
+        // Pending live updates belong to the invalidated runtime command
+        // generation; current values remain the musician's active settings.
+        self.parameters.clear();
+        self.parameter_cursor = 0;
         for (slot, instance) in &mut self.voices {
             if slot.held {
                 slot.held = false;
@@ -3624,12 +3778,13 @@ impl GraphEngine {
         for (slot, instance) in &mut self.voices {
             *slot = VoiceSlot::default();
             instance.reset();
-            instance.restore_parameters();
         }
         if let Some(effects) = &mut self.stereo_effects {
             effects.reset();
         }
         self.effects_nonfinite_seen = 0;
+        self.parameters.clear();
+        self.parameter_cursor = 0;
     }
     pub fn reset(&mut self) {
         self.clock = 0;
@@ -3641,6 +3796,7 @@ impl GraphEngine {
         self.master_output.reset();
         self.nonfinite_samples = 0;
         self.parameter_cursor = 0;
+        self.parameters.clear();
         for (slot, instance) in &mut self.voices {
             *slot = VoiceSlot::default();
             instance.reset();
@@ -3697,7 +3853,7 @@ impl GraphEngine {
                 s *= self.graph.instrument_gain;
                 self.instrument_output_peak = self.instrument_output_peak.max(s.abs());
                 if slot.fade > 0 {
-                    let t = 1. - slot.fade as f32 / 64.;
+                    let t = 1. - slot.fade as f32 / self.voice_fade_frames as f32;
                     s = slot.fade_from * (1. - t) + s * t;
                     slot.fade -= 1
                 }
@@ -3729,6 +3885,10 @@ impl GraphEngine {
             frame[1] = pre_protection.1;
             self.clock = self.clock.checked_add(1).ok_or("sample clock overflow")?;
         }
+        if self.parameter_cursor == self.parameters.len() {
+            self.parameters.clear();
+            self.parameter_cursor = 0;
+        }
         if apply_master {
             self.master_output.process(out);
         }
@@ -3739,10 +3899,12 @@ impl GraphEngine {
             return Err("stereo effects sample rate does not match engine".into());
         }
         self.stereo_effects = Some(graph.instantiate());
+        self.effects_nonfinite_seen = 0;
         Ok(())
     }
     pub fn clear_stereo_effects(&mut self) {
         self.stereo_effects = None;
+        self.effects_nonfinite_seen = 0;
     }
     pub fn stereo_effect_memory_bytes(&self) -> usize {
         self.stereo_effects
@@ -3990,6 +4152,110 @@ impl GraphInstance {
 #[cfg(test)]
 mod runtime_tests {
     use super::*;
+
+    #[test]
+    fn parameter_event_capacity_recycles_for_long_running_sessions() {
+        let mut engine = GraphEngine::new(48_000.0, crate::Preset::default()).unwrap();
+        let mut frame = [0.0_f32; 2];
+        for index in 0..100_000 {
+            let cents = (index % 101) as f32 - 50.0;
+            engine
+                .schedule_parameter(
+                    engine.sample_clock(),
+                    "osc",
+                    ParameterUpdate::FineCents(cents),
+                )
+                .unwrap();
+            engine.render(&mut frame).unwrap();
+        }
+        assert_eq!(engine.parameters.len(), 0);
+        assert_eq!(engine.parameter_cursor, 0);
+        assert!(engine.parameters.capacity() >= MAX_PARAMETER_EVENTS);
+    }
+
+    #[test]
+    fn pending_parameter_capacity_is_reusable_and_stable_at_equal_frames() {
+        let mut engine = GraphEngine::new(48_000.0, crate::Preset::default()).unwrap();
+        for index in 0..MAX_PARAMETER_EVENTS {
+            engine
+                .schedule_parameter(0, "osc", ParameterUpdate::FineCents(index as f32 / 10.0))
+                .unwrap();
+        }
+        assert!(
+            engine
+                .schedule_parameter(0, "osc", ParameterUpdate::FineCents(1.0))
+                .is_err()
+        );
+        let mut frame = [0.0_f32; 2];
+        engine.render(&mut frame).unwrap();
+        engine
+            .schedule_parameter(1, "osc", ParameterUpdate::FineCents(2.0))
+            .unwrap();
+        assert_eq!(engine.parameters.len(), 1);
+        assert!(engine.parameters.capacity() >= MAX_PARAMETER_EVENTS);
+    }
+
+    #[test]
+    fn panic_preserves_live_parameters_while_full_reset_restores_defaults() {
+        let mut engine = GraphEngine::new(48_000.0, crate::Preset::default()).unwrap();
+        engine
+            .schedule_parameter(0, "osc", ParameterUpdate::FineCents(23.0))
+            .unwrap();
+        let mut frame = [0.0_f32; 2];
+        engine.render(&mut frame).unwrap();
+        engine.panic_immediate();
+        let osc = engine
+            .graph
+            .modules
+            .iter()
+            .position(|m| m.id == "osc")
+            .unwrap();
+        assert!(matches!(
+            engine.voices[0].1.parameters[osc],
+            ModuleKind::Oscillator {
+                fine_cents: 23.0,
+                ..
+            }
+        ));
+        engine.reset();
+        assert!(matches!(
+            engine.voices[0].1.parameters[osc],
+            ModuleKind::Oscillator {
+                fine_cents: 0.0,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn panic_discards_future_parameter_events_but_keeps_current_values() {
+        let mut engine = GraphEngine::new(48_000.0, crate::Preset::default()).unwrap();
+        engine
+            .schedule_parameter(0, "osc", ParameterUpdate::FineCents(12.0))
+            .unwrap();
+        let mut frame = [0.0_f32; 2];
+        engine.render(&mut frame).unwrap();
+        engine
+            .schedule_parameter(10, "osc", ParameterUpdate::FineCents(24.0))
+            .unwrap();
+        engine.panic();
+        let mut silence = vec![0.0_f32; 32];
+        engine.render(&mut silence).unwrap();
+        let osc = engine
+            .graph
+            .modules
+            .iter()
+            .position(|m| m.id == "osc")
+            .unwrap();
+        assert!(matches!(
+            engine.voices[0].1.parameters[osc],
+            ModuleKind::Oscillator {
+                fine_cents: 12.0,
+                ..
+            }
+        ));
+        assert!(engine.parameters.is_empty());
+    }
     #[test]
     fn all_references_compile_and_render() {
         for (name, definition) in reference_instruments(&crate::Preset::default()) {
@@ -4711,6 +4977,9 @@ pub struct InstrumentDefinition {
 }
 impl InstrumentDefinition {
     pub fn prepare(&self, sample_rate: f32) -> Result<PreparedInstrumentDefinition, String> {
+        if !sample_rate.is_finite() || !(8_000.0..=384_000.0).contains(&sample_rate) {
+            return Err("instrument preparation sample rate must be in 8000..=384000 Hz".into());
+        }
         Ok(PreparedInstrumentDefinition {
             id: self.id.clone(),
             voice_graph: self.voice_graph.compile().map_err(|e| e.to_string())?,

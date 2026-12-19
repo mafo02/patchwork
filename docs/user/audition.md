@@ -35,7 +35,7 @@ The lower row starts at C in the selected octave; the upper row starts at the sa
 
 Performance modes are Timed, Latch and Hold. Latch toggles a note when its key is pressed again. Hold sends note-off when the physical key is released. Hold appears in the Tab cycle only after the terminal has actually sent a key-release event; many terminal configurations do not provide this. Terminal-marked autorepeat retriggers notes in Timed mode and is ignored in Latch and Hold. Terminals that report repeats only as ordinary presses cannot distinguish an autorepeat from a new press, which can limit repeated playing without key-up reporting.
 
-The on-screen meter shows output peak and RMS, requested/active instrument, mode and voice counts, master volume, queue drops and callback frame sizes. Input-to-callback percentiles are shown over the latest 1,024 applied commands. They begin after the terminal delivers a key event and end at the next audio callback boundary; they do not include physical keyboard or speaker latency.
+The on-screen meter shows output peak and RMS, requested/active instrument, mode and voice counts, master volume, queue drops and callback frame sizes. Input-to-callback percentiles are shown over the latest 1,024 applied commands. They begin after the terminal delivers a key event and end at the next audio callback boundary; they do not include physical keyboard or speaker latency. Diagnostics distinguish empty measurements from histogram overflow; callbacks longer than 100 ms are counted as overflow and are not reported as a truncated percentile.
 
 ## Audio buffers and diagnostics
 
@@ -45,9 +45,9 @@ By default CPAL uses its default output buffer configuration. Try a fixed reques
 cargo run --release -- audition --buffer-frames 128 --diagnostics
 ```
 
-Allowed sizes are 64, 128, 256 and 512 frames. If the device cannot accept the request, stream creation reports the error. The interface shows the requested buffer and actual callback frame minimum, average and maximum. `--diagnostics` prints callback counts, audio errors and command latency percentiles after quitting.
+Allowed sizes are 64, 128, 256 and 512 frames. If the device cannot accept the request, stream creation reports the error. The negotiated device sample rate prepares the instrument and scales live note/gate events. The interface shows the requested buffer and actual callback frame minimum, average and maximum. `--diagnostics` prints callback counts, device/render/input errors, histogram overflow and command latency percentiles after quitting.
 
-Normal note release lets the instrument effects graph continue processing silent input. Switching instruments fades over 128 frames, then clears the old instrument. Esc performs a hard panic: it fades the active output and clears voices plus instrument effect state so residual state cannot return.
+Normal note release lets the instrument effects graph continue processing silent input. Switching instruments crossfades over the 128-frame duration referenced at 48 kHz, then clears the old instrument; duration scales with the prepared sample rate. While a fade is active, only the most recent requested destination is retained. Esc performs panic over the 64-frame duration referenced at 48 kHz, fading the combined audible output and then clearing voice and effect histories. Current instrument settings and master volume survive panic; full reset restores prepared defaults. A zero-millisecond triggered gate is rejected.
 
 ## Delay and chorus examples
 

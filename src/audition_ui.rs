@@ -44,7 +44,9 @@ struct LiveMetrics {
     callback_min_frames: AtomicU64,
     callback_max_frames: AtomicU64,
     callback_max_duration_ns: AtomicU64,
+    callback_min_duration_ns: AtomicU64,
     callback_deadline_exceedances: AtomicU64,
+    callback_histogram_overflow: AtomicU64,
     callback_duration_histogram: [AtomicU64; CALLBACK_HISTOGRAM_BUCKETS],
 }
 
@@ -58,7 +60,9 @@ impl LiveMetrics {
             callback_min_frames: AtomicU64::new(u64::MAX),
             callback_max_frames: AtomicU64::new(0),
             callback_max_duration_ns: AtomicU64::new(0),
+            callback_min_duration_ns: AtomicU64::new(u64::MAX),
             callback_deadline_exceedances: AtomicU64::new(0),
+            callback_histogram_overflow: AtomicU64::new(0),
             callback_duration_histogram: std::array::from_fn(|_| AtomicU64::new(0)),
         }
     }
@@ -73,12 +77,18 @@ impl LiveMetrics {
             .fetch_max(frames, Ordering::Relaxed);
         self.callback_max_duration_ns
             .fetch_max(duration_ns, Ordering::Relaxed);
+        self.callback_min_duration_ns
+            .fetch_min(duration_ns, Ordering::Relaxed);
         let deadline_ns = frames.saturating_mul(1_000_000_000) / sample_rate.max(1) as u64;
         if duration_ns > deadline_ns {
             self.callback_deadline_exceedances
                 .fetch_add(1, Ordering::Relaxed);
         }
-        self.callback_duration_histogram[((duration_ns / 1_000).min(1_001)) as usize]
+        if duration_ns > 100_000_000 {
+            self.callback_histogram_overflow
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        self.callback_duration_histogram[((duration_ns / 100_000).min(1_001)) as usize]
             .fetch_add(1, Ordering::Relaxed);
     }
 
@@ -100,9 +110,12 @@ impl LiveMetrics {
             callback_p99_us: self.duration_percentile_us(callback_count, 0.99),
             callback_max_duration_us: (callback_count > 0)
                 .then(|| self.callback_max_duration_ns.load(Ordering::Relaxed) as f64 / 1_000.0),
+            callback_min_duration_us: (callback_count > 0)
+                .then(|| self.callback_min_duration_ns.load(Ordering::Relaxed) as f64 / 1_000.0),
             callback_deadline_exceedances: self
                 .callback_deadline_exceedances
                 .load(Ordering::Relaxed),
+            callback_histogram_overflow: self.callback_histogram_overflow.load(Ordering::Relaxed),
         }
     }
 
@@ -115,7 +128,7 @@ impl LiveMetrics {
         for (bucket, samples) in self.callback_duration_histogram.iter().enumerate() {
             accumulated += samples.load(Ordering::Relaxed);
             if accumulated >= target {
-                return Some(bucket.min(1_000) as f64);
+                return (bucket < 1_001).then_some((bucket as f64 + 1.0) * 100.0);
             }
         }
         None
@@ -134,7 +147,9 @@ struct LiveSnapshot {
     callback_p95_us: Option<f64>,
     callback_p99_us: Option<f64>,
     callback_max_duration_us: Option<f64>,
+    callback_min_duration_us: Option<f64>,
     callback_deadline_exceedances: u64,
+    callback_histogram_overflow: u64,
 }
 
 pub fn run_audition(
@@ -146,6 +161,9 @@ pub fn run_audition(
     buffer_frames: Option<u32>,
     diagnostics: bool,
 ) -> Result<(), String> {
+    if !(-3..=3).contains(&octave) {
+        return Err("audition octave must be in -3..=3".into());
+    }
     if let Some(frames) = buffer_frames
         && ![64, 128, 256, 512].contains(&frames)
     {
@@ -243,7 +261,7 @@ pub fn run_audition(
             },
             move |error| {
                 error_metrics.audio_errors.fetch_add(1, Ordering::Relaxed);
-                eprintln!("audio stream error: {error}");
+                let _ = error;
             },
             None,
         )
@@ -332,17 +350,22 @@ fn run_terminal(
     if diagnostics {
         let snapshot = metrics.snapshot();
         eprintln!(
-            "\nAudition diagnostics: {} Hz stereo f32; requested buffer={} frames; callbacks={} frames min/avg/max={:?}/{:?}/{:?}; execution p50/p95/p99/max={:?}/{:?}/{:?}/{:?} us; deadline exceedances={}; audio errors={}",
+            "\nAudition diagnostics: {} Hz stereo f32; requested buffer={} frames; callbacks={} frames min/avg/max={:?}/{:?}/{:?}, budget(avg)={:?} us; execution min/p50/p95/p99/max={:?}/{:?}/{:?}/{:?}/{:?} us (100 us bins, >100 ms percentile unavailable, overflow={}); deadline exceedances={}; audio errors={}",
             snapshot.sample_rate_hz,
             requested_buffer.map_or_else(|| "default".into(), |frames| frames.to_string()),
             snapshot.callback_count,
             snapshot.callback_min_frames,
             snapshot.callback_average_frames,
             snapshot.callback_max_frames,
+            snapshot
+                .callback_average_frames
+                .map(|frames| frames * 1_000_000.0 / snapshot.sample_rate_hz.max(1) as f64),
+            snapshot.callback_min_duration_us,
             snapshot.callback_p50_us,
             snapshot.callback_p95_us,
             snapshot.callback_p99_us,
             snapshot.callback_max_duration_us,
+            snapshot.callback_histogram_overflow,
             snapshot.callback_deadline_exceedances,
             snapshot.audio_errors,
         );
@@ -474,10 +497,11 @@ fn event_loop(
                 match event {
                     Event::Key(key) => {
                         client.mark_input_received();
+                        let code = normalize_key_code(key.code);
                         if key.kind == KeyEventKind::Release {
                             hold_supported = true;
                         }
-                        if key.code == KeyCode::Esc {
+                        if code == KeyCode::Esc {
                             app.apply(AuditionAction::Panic, client, sample_rate);
                             pressed_keys.clear();
                             held_notes.clear();
@@ -486,30 +510,30 @@ fn event_loop(
                             continue;
                         }
                         if key.kind == KeyEventKind::Release {
-                            if let Some(press) = held_notes.remove(&key.code)
+                            if let Some(press) = held_notes.remove(&code)
                                 && let Some(note) = release_note_owner(press, &mut note_owners)
                             {
                                 app.apply(AuditionAction::NoteUp(note), client, sample_rate);
                             }
-                            pressed_keys.remove(&key.code);
+                            pressed_keys.remove(&code);
                             client.clear_input_received();
                             continue;
                         }
                         if key.kind == KeyEventKind::Repeat {
                             if app.mode == PerformanceMode::Timed
-                                && let Some(note) = key_note(key.code, app.octave)
+                                && let Some(note) = key_note(code, app.octave)
                             {
                                 app.apply(AuditionAction::NoteDown(note), client, sample_rate);
                             }
                             client.clear_input_received();
                             continue;
                         }
-                        if key.kind != KeyEventKind::Press || !pressed_keys.insert(key.code) {
+                        if key.kind != KeyEventKind::Press || !pressed_keys.insert(code) {
                             client.clear_input_received();
                             continue;
                         }
                         quit = handle_key(
-                            key.code,
+                            code,
                             key.modifiers,
                             app,
                             client,
@@ -519,7 +543,7 @@ fn event_loop(
                             &mut show_help,
                             hold_supported,
                         );
-                        if key.code == KeyCode::Char(' ') {
+                        if code == KeyCode::Char(' ') {
                             pressed_keys.clear();
                             held_notes.clear();
                             note_owners.clear();
@@ -644,17 +668,19 @@ fn handle_key(
                     );
                     return false;
                 }
-                held_notes.insert(
-                    key,
-                    PhysicalPress {
-                        note,
-                        mode: app.mode,
-                    },
-                );
-                if app.mode == PerformanceMode::Hold {
-                    note_owners.insert(note, 1);
-                }
                 app.apply(AuditionAction::NoteDown(note), client, sample_rate);
+                if app.last_error.is_none() {
+                    held_notes.insert(
+                        key,
+                        PhysicalPress {
+                            note,
+                            mode: app.mode,
+                        },
+                    );
+                    if app.mode == PerformanceMode::Hold {
+                        note_owners.insert(note, 1);
+                    }
+                }
             }
         }
     }
@@ -914,12 +940,46 @@ fn note_name(note: u8) -> String {
     const NAMES: [&str; 12] = [
         "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
     ];
-    format!("{}{}", NAMES[note as usize % 12], note / 12 - 1)
+    format!("{}{}", NAMES[note as usize % 12], note as i16 / 12 - 1)
+}
+
+fn normalize_key_code(key: KeyCode) -> KeyCode {
+    match key {
+        KeyCode::Char(character) if character.is_ascii() => {
+            KeyCode::Char(character.to_ascii_lowercase())
+        }
+        _ => key,
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_callback_histogram_reports_empty_and_overflow_explicitly() {
+        let metrics = LiveMetrics::new(48_000);
+        assert_eq!(metrics.snapshot().callback_p50_us, None);
+        for duration in [
+            100_000,
+            999_000,
+            1_000_000,
+            1_001_000,
+            2_667_000,
+            5_333_000,
+            10_667_000,
+            25_000_000,
+            100_000_000,
+            100_100_000,
+        ] {
+            metrics.record_callback(128, 48_000, duration);
+        }
+        let snapshot = metrics.snapshot();
+        assert_eq!(snapshot.callback_p50_us, Some(2_700.0));
+        assert_eq!(snapshot.callback_p99_us, None);
+        assert_eq!(snapshot.callback_histogram_overflow, 1);
+        assert_eq!(snapshot.callback_max_duration_us, Some(100_100.0));
+    }
 
     #[test]
     fn keyboard_rows_are_chromatic_and_follow_octave() {
@@ -940,6 +1000,19 @@ mod tests {
         assert_eq!(key_note(KeyCode::Char(','), 0), Some(72));
         assert_eq!(key_note(KeyCode::Char('i'), 0), Some(84));
         assert_eq!(key_note(KeyCode::Char('Z'), 0), Some(60));
+    }
+
+    #[test]
+    fn key_release_normalization_and_note_names_cover_all_midi_values() {
+        assert_eq!(normalize_key_code(KeyCode::Char('Z')), KeyCode::Char('z'));
+        assert_eq!(normalize_key_code(KeyCode::Char('2')), KeyCode::Char('2'));
+        assert_eq!(note_name(0), "C-1");
+        assert_eq!(note_name(12), "C0");
+        assert_eq!(note_name(60), "C4");
+        assert_eq!(note_name(127), "G9");
+        for note in 0..=127 {
+            assert!(!note_name(note).is_empty());
+        }
     }
 
     #[test]

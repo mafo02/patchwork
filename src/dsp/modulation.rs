@@ -91,6 +91,7 @@ pub struct SampleHold {
 impl SampleHold {
     /// Capture the input on the first sample, then at each periodic phase wrap.
     pub fn tick(&mut self, input: f32, rate_hz: f32, sample_rate: f32) -> f32 {
+        let input = if input.is_finite() { input } else { 0.0 };
         if !self.initialized {
             self.value = input;
             self.initialized = true;
@@ -123,6 +124,16 @@ pub fn map_control(
     maximum: f32,
     exponent: f32,
 ) -> f32 {
+    if !minimum.is_finite()
+        || !maximum.is_finite()
+        || minimum >= maximum
+        || !value.is_finite()
+        || !exponent.is_finite()
+        || !(0.05..=20.0).contains(&exponent)
+        || (kind == ControlCurveKind::Exponential && minimum <= 0.0)
+    {
+        return 0.0;
+    }
     let x = value.clamp(0.0, 1.0);
     match kind {
         ControlCurveKind::Linear => minimum + (maximum - minimum) * x,
@@ -194,6 +205,28 @@ mod tests {
         assert_eq!(hold.tick(-0.5, 2.0, 8.0), 0.25);
         assert_eq!(hold.tick(0.75, 2.0, 8.0), 0.25);
         assert_eq!(hold.tick(-0.25, 2.0, 8.0), -0.25);
+    }
+
+    #[test]
+    fn sample_hold_recovers_nonfinite_inputs_instead_of_retaining_them() {
+        let mut hold = SampleHold::default();
+        assert_eq!(hold.tick(f32::NAN, 1.0, 4.0), 0.0);
+        assert_eq!(hold.tick(2.0, 0.1, 4.0), 0.0);
+        assert!(hold.tick(f32::INFINITY, 4.0, 4.0).is_finite());
+        assert_eq!(hold.tick(3.0, 4.0, 4.0), 3.0);
+    }
+
+    #[test]
+    fn exponential_curve_public_helper_rejects_nonpositive_domain() {
+        assert_eq!(
+            map_control(0.5, ControlCurveKind::Exponential, 0.0, 10.0, 1.0),
+            0.0
+        );
+        assert_eq!(
+            map_control(0.5, ControlCurveKind::Exponential, -1.0, 10.0, 1.0),
+            0.0
+        );
+        assert!(map_control(0.5, ControlCurveKind::Exponential, 1.0, 10.0, 1.0).is_finite());
     }
 
     #[test]

@@ -98,7 +98,8 @@ Future named composition should permit a parent such as "Full Mental Overdrive" 
 | M2.7 | Time-domain effects (delay, chorus) |
 | M2.8 | Reverb and spatial processing |
 | M2.8.1 | Corrective runtime hardening |
-| M2.9 | Dynamics and tonal processing |
+| M2.9 | Ladder filters and saturation |
+| Before M3 | Runtime correctness, performance and verification consolidation |
 | M3.0 | Named instrument composition |
 | M3.1 | Declarative instrument definitions |
 | Later M3.x (if needed) | Internal sequencers and further compound systems |
@@ -120,3 +121,13 @@ Retrieved from `main` on 2026-12-19; Git blob identifiers identify the exact sou
 | architecture.md | docs/architecture.md | 5d7a1a26b98281d30faea238608f1f650b077aa8 |
 
 The current repository takes precedence over these snapshots. Update this state summary after milestone completion or acceptance changes.
+
+## M2.9 implementation snapshot
+
+- Added four-stage transistor-inspired and three-stage diode-inspired ladder nodes plus reusable mono and stereo Soft/Polynomial/Asymmetric saturation.
+- Added Acid Wire II, Copper Ladder and Velvet Circuit Driven, and filter-tour, resonance-sweep, acid-sequence, saturation-tour and ladder-pad demonstrations.
+- Deterministic reference compilation and render tests pass. Selected callback allocator instrumentation observed zero allocations and frees during active ladder and saturation parameter automation.
+- Release offline bench matrix: three runs at 0, 1, 4, 16 and 32 voices for six unchanged and three new references. Matched unchanged reference medians moved between -2.8% and +5.5%; new 32-voice render times were Acid Wire II 2.047 s, Copper Ladder 1.673 s and Velvet Circuit Driven 1.708 s for 10 seconds of audio. These are offline-throughput measurements.
+- A representative arpeggio WAV remained byte-identical across the change. Full unchanged-render matrix, detailed filter/harmonic/alias/intermod analysis and 128/256-frame response matrix remain unmeasured.
+- Named performance-control metadata, interactive controls, applied-value observations and queue-coalesced control transport are not delivered. The new demos use the existing scheduled graph-parameter API. This is an outstanding M2.9 acceptance gap.
+- Formal live audio acceptance is pending. No physical output device was reported by the local host during the initial environment inspection; no M2.9 hardware audition or stress result is claimed.

@@ -2,6 +2,7 @@
 use crate::{
     OscMode, Wave,
     dsp::modulation::{ControlCurveKind, LfoPolarity, LfoWaveform, PhasePolicy},
+    dsp::{ladder::DiodeLadder, ladder::TransistorLadder, saturation::SaturationMode},
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -71,6 +72,24 @@ pub enum ModuleKind {
         cutoff_hz: f32,
         resonance: f32,
         output_gain: f32,
+    },
+    TransistorLadder {
+        cutoff_hz: f32,
+        resonance: f32,
+        drive_db: f32,
+        output_gain_db: f32,
+    },
+    DiodeLadder {
+        cutoff_hz: f32,
+        resonance: f32,
+        drive_db: f32,
+        output_gain_db: f32,
+    },
+    Saturation {
+        mode: SaturationMode,
+        drive_db: f32,
+        output_gain_db: f32,
+        wet: f32,
     },
     ControlScale {
         scale: f32,
@@ -274,7 +293,9 @@ fn ports(kind: &ModuleKind) -> Vec<Port> {
             signal: Audio,
             required: false,
         }],
-        ModuleKind::Filter { .. } => vec![
+        ModuleKind::Filter { .. }
+        | ModuleKind::TransistorLadder { .. }
+        | ModuleKind::DiodeLadder { .. } => vec![
             Port {
                 name: "signal",
                 direction: Input,
@@ -292,6 +313,20 @@ fn ports(kind: &ModuleKind) -> Vec<Port> {
                 direction: Input,
                 signal: Control(Quality),
                 required: false,
+            },
+            Port {
+                name: "output",
+                direction: Output,
+                signal: Audio,
+                required: false,
+            },
+        ],
+        ModuleKind::Saturation { .. } => vec![
+            Port {
+                name: "signal",
+                direction: Input,
+                signal: Audio,
+                required: true,
             },
             Port {
                 name: "output",
@@ -773,6 +808,40 @@ fn validate_kind(k: &ModuleKind, id: &str) -> Result<(), CompileError> {
                 || !(0.5..=10.0).contains(resonance)
                 || !output_gain.is_finite()
                 || !(0.0..=4.0).contains(output_gain)
+        }
+        ModuleKind::TransistorLadder {
+            cutoff_hz,
+            resonance,
+            drive_db,
+            output_gain_db,
+        }
+        | ModuleKind::DiodeLadder {
+            cutoff_hz,
+            resonance,
+            drive_db,
+            output_gain_db,
+        } => {
+            !cutoff_hz.is_finite()
+                || !(20.0..=20_000.0).contains(cutoff_hz)
+                || !resonance.is_finite()
+                || !(0.0..=1.0).contains(resonance)
+                || !drive_db.is_finite()
+                || !(0.0..=24.0).contains(drive_db)
+                || !output_gain_db.is_finite()
+                || !(-24.0..=12.0).contains(output_gain_db)
+        }
+        ModuleKind::Saturation {
+            drive_db,
+            output_gain_db,
+            wet,
+            ..
+        } => {
+            !drive_db.is_finite()
+                || !(0.0..=24.0).contains(drive_db)
+                || !output_gain_db.is_finite()
+                || !(-24.0..=12.0).contains(output_gain_db)
+                || !wet.is_finite()
+                || !(0.0..=1.0).contains(wet)
         }
         ModuleKind::ControlScale { scale, offset, .. } => {
             !scale.is_finite()
@@ -1842,6 +1911,9 @@ pub fn reference_instruments(preset: &crate::Preset) -> Vec<(&'static str, Graph
         ],
         0.32,
     );
+    let acid_wire_ii = replace_ladder(acid_wire.clone(), true);
+    let copper_ladder = replace_ladder(velvet_circuit.clone(), false);
+    let velvet_circuit_driven = insert_voice_saturation(velvet_circuit.clone());
     let tremor_stereo = tremor.clone();
     let glass_tide_echo = glass_tide.clone();
     let signal_drift_echo = signal_drift.clone();
@@ -1869,7 +1941,67 @@ pub fn reference_instruments(preset: &crate::Preset) -> Vec<(&'static str, Graph
         ("velvet-circuit-chamber", velvet_circuit_chamber),
         ("glass-tide-cathedral", glass_tide_cathedral),
         ("signal-drift-horizon", signal_drift_horizon),
+        ("acid-wire-ii", acid_wire_ii),
+        ("copper-ladder", copper_ladder),
+        ("velvet-circuit-driven", velvet_circuit_driven),
     ]
+}
+
+fn replace_ladder(mut graph: GraphDef, diode: bool) -> GraphDef {
+    for module in &mut graph.modules {
+        if let ModuleKind::Filter {
+            cutoff_hz,
+            resonance,
+            ..
+        } = module.kind
+        {
+            module.kind = if diode {
+                ModuleKind::DiodeLadder {
+                    cutoff_hz,
+                    resonance: (resonance / 10.0).clamp(0.0, 1.0),
+                    drive_db: 6.0,
+                    output_gain_db: 0.0,
+                }
+            } else {
+                ModuleKind::TransistorLadder {
+                    cutoff_hz,
+                    resonance: (resonance / 10.0).clamp(0.0, 1.0),
+                    drive_db: 4.0,
+                    output_gain_db: 0.0,
+                }
+            };
+            break;
+        }
+    }
+    graph
+}
+
+fn insert_voice_saturation(mut graph: GraphDef) -> GraphDef {
+    let Some(connection_index) = graph
+        .connections
+        .iter()
+        .position(|connection| connection.to.module == "amp" && connection.to.port == "signal")
+    else {
+        return graph;
+    };
+    let original = graph.connections[connection_index].clone();
+    graph.connections[connection_index].to = Endpoint::new("voice-drive", "signal");
+    graph.modules.push(module(
+        "voice-drive",
+        ModuleKind::Saturation {
+            mode: SaturationMode::Soft,
+            drive_db: 8.0,
+            output_gain_db: -3.0,
+            wet: 0.65,
+        },
+    ));
+    graph.connections.push(edge(
+        "voice-drive",
+        "output",
+        &original.to.module,
+        &original.to.port,
+    ));
+    graph
 }
 
 /// Shared stereo movement or parallel dry/processed graph used by atomic references.
@@ -1902,7 +2034,37 @@ pub fn stereo_effect_graph(name: &str) -> Option<stereo::StereoGraphDef> {
             wet,
         }
     };
-    let modules = if name == "velvet-circuit-chorus" {
+    let modules = if name == "velvet-circuit-driven" {
+        vec![
+            M {
+                id: "input".into(),
+                kind: K::Input,
+            },
+            M {
+                id: "saturation".into(),
+                kind: K::Saturation {
+                    mode: SaturationMode::Polynomial,
+                    drive_db: 10.0,
+                    output_gain_db: -2.0,
+                    wet: 0.7,
+                },
+            },
+            M {
+                id: "chorus".into(),
+                kind: K::Chorus {
+                    base_ms: 18.0,
+                    depth_ms: 2.5,
+                    rate_hz: 0.35,
+                    phase_offset_cycles: 0.25,
+                    wet: 0.22,
+                },
+            },
+            M {
+                id: "output".into(),
+                kind: K::Output,
+            },
+        ]
+    } else if name == "velvet-circuit-chorus" {
         vec![
             M {
                 id: "input".into(),
@@ -2378,7 +2540,13 @@ pub fn stereo_effect_graph(name: &str) -> Option<stereo::StereoGraphDef> {
     } else {
         return None;
     };
-    let connections = if name == "velvet-circuit-chamber" {
+    let connections = if name == "velvet-circuit-driven" {
+        vec![
+            c("input", "saturation", 0),
+            c("saturation", "chorus", 0),
+            c("chorus", "output", 0),
+        ]
+    } else if name == "velvet-circuit-chamber" {
         vec![
             c("input", "chorus", 0),
             c("chorus", "reverb", 0),
@@ -2677,35 +2845,26 @@ pub fn filter_tour_graph() -> GraphDef {
             },
             ModuleDef {
                 id: "lp-resonant".into(),
-                kind: ModuleKind::Filter {
-                    mode: FilterMode::LowPass,
+                kind: ModuleKind::TransistorLadder {
                     cutoff_hz: 1500.0,
-                    resonance: 5.0,
-                    output_gain: 1.0,
+                    resonance: 0.72,
+                    drive_db: 4.0,
+                    output_gain_db: 0.0,
                 },
             },
             ModuleDef {
                 id: "hp".into(),
-                kind: ModuleKind::Filter {
-                    mode: FilterMode::HighPass,
-                    cutoff_hz: 1800.0,
-                    resonance: std::f32::consts::FRAC_1_SQRT_2,
-                    output_gain: 1.0,
-                },
-            },
-            ModuleDef {
-                id: "bp".into(),
-                kind: ModuleKind::Filter {
-                    mode: FilterMode::BandPass,
-                    cutoff_hz: 900.0,
-                    resonance: 3.0,
-                    output_gain: 1.0,
+                kind: ModuleKind::DiodeLadder {
+                    cutoff_hz: 1500.0,
+                    resonance: 0.62,
+                    drive_db: 6.0,
+                    output_gain_db: 0.0,
                 },
             },
             ModuleDef {
                 id: "tour-mix".into(),
                 kind: ModuleKind::Mixer {
-                    gains: vec![1.0, 0.0, 0.0, 0.0],
+                    gains: vec![1.0, 0.0, 0.0],
                 },
             },
             ModuleDef {
@@ -2732,11 +2891,9 @@ pub fn filter_tour_graph() -> GraphDef {
             edge("osc", "signal", "lp-low", "signal"),
             edge("osc", "signal", "lp-resonant", "signal"),
             edge("osc", "signal", "hp", "signal"),
-            edge("osc", "signal", "bp", "signal"),
             edge("lp-low", "output", "tour-mix", "in0"),
             edge("lp-resonant", "output", "tour-mix", "in1"),
             edge("hp", "output", "tour-mix", "in2"),
-            edge("bp", "output", "tour-mix", "in3"),
             edge("tour-mix", "signal", "amp", "signal"),
             edge("env", "envelope", "amp", "gain"),
             edge("amp", "output", "out", "signal"),
@@ -2901,8 +3058,13 @@ struct ModuleState {
     filter: crate::dsp::filter::TptSvf,
     filter_cutoff: f32,
     filter_q: f32,
+    filter_drive: f32,
+    filter_output_db: f32,
     filter_smoothing: f32,
     filter_parameters_started: bool,
+    transistor: TransistorLadder,
+    diode: DiodeLadder,
+    saturation: crate::dsp::saturation::Saturator,
     noise: crate::dsp::noise::WhiteNoise,
 }
 impl Default for ModuleState {
@@ -2918,8 +3080,13 @@ impl Default for ModuleState {
             filter: crate::dsp::filter::TptSvf::default(),
             filter_cutoff: 0.0,
             filter_q: 0.0,
+            filter_drive: 0.0,
+            filter_output_db: 0.0,
             filter_smoothing: 0.0,
             filter_parameters_started: false,
+            transistor: TransistorLadder::default(),
+            diode: DiodeLadder::default(),
+            saturation: crate::dsp::saturation::Saturator::default(),
             noise: crate::dsp::noise::WhiteNoise::new(1),
         }
     }
@@ -3293,6 +3460,91 @@ impl GraphInstance {
                     };
                     out.audio = filtered * *output_gain;
                 }
+                ModuleKind::TransistorLadder {
+                    cutoff_hz,
+                    resonance,
+                    drive_db,
+                    output_gain_db,
+                }
+                | ModuleKind::DiodeLadder {
+                    cutoff_hz,
+                    resonance,
+                    drive_db,
+                    output_gain_db,
+                } => {
+                    let input = self.input(index, 0);
+                    let target_cutoff = inputs[1]
+                        .map(|src| self.values[src.module].get(src.port))
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(*cutoff_hz);
+                    let target_resonance = inputs[2]
+                        .map(|src| self.values[src.module].get(src.port))
+                        .filter(|v| v.is_finite())
+                        .unwrap_or(*resonance);
+                    let state = &mut self.states[index];
+                    if !state.filter_parameters_started {
+                        state.filter_cutoff = *cutoff_hz;
+                        state.filter_q = *resonance;
+                        state.filter_drive = *drive_db;
+                        state.filter_output_db = *output_gain_db;
+                        state.filter_smoothing = 1.0 - (-1.0 / (sample_rate * 0.005)).exp();
+                        state.filter_parameters_started = true;
+                    }
+                    let cutoff = if inputs[1].is_some() {
+                        target_cutoff
+                    } else {
+                        state.filter_cutoff +=
+                            (target_cutoff - state.filter_cutoff) * state.filter_smoothing;
+                        state.filter_cutoff
+                    };
+                    let q = if inputs[2].is_some() {
+                        target_resonance
+                    } else {
+                        state.filter_q +=
+                            (target_resonance - state.filter_q) * state.filter_smoothing;
+                        state.filter_q
+                    };
+                    state.filter_drive += (*drive_db - state.filter_drive) * state.filter_smoothing;
+                    state.filter_output_db +=
+                        (*output_gain_db - state.filter_output_db) * state.filter_smoothing;
+                    let lookup = cutoff_lookup;
+                    out.audio = match kind {
+                        ModuleKind::TransistorLadder { .. } => state.transistor.process(
+                            input,
+                            cutoff,
+                            q,
+                            state.filter_drive,
+                            state.filter_output_db,
+                            sample_rate,
+                            lookup,
+                        ),
+                        _ => state.diode.process(
+                            input,
+                            cutoff,
+                            q,
+                            state.filter_drive,
+                            state.filter_output_db,
+                            sample_rate,
+                            lookup,
+                        ),
+                    };
+                }
+                ModuleKind::Saturation {
+                    mode,
+                    drive_db,
+                    output_gain_db,
+                    wet,
+                } => {
+                    let input = self.input(index, 0);
+                    out.audio = self.states[index].saturation.process(
+                        input,
+                        *mode,
+                        *drive_db,
+                        *output_gain_db,
+                        *wet,
+                        sample_rate,
+                    );
+                }
                 ModuleKind::ControlScale { scale, offset, .. } => {
                     out.control = self.input(index, 0) * *scale + *offset;
                 }
@@ -3470,7 +3722,11 @@ impl GraphEngine {
         }
         let graph = std::sync::Arc::new(graph);
         let needs_cutoff_lookup = graph.modules.iter().enumerate().any(|(index, module)| {
-            matches!(module.kind, ModuleKind::Filter { .. }) && graph.inputs[index][1].is_some()
+            matches!(
+                module.kind,
+                ModuleKind::TransistorLadder { .. } | ModuleKind::DiodeLadder { .. }
+            ) || (matches!(module.kind, ModuleKind::Filter { .. })
+                && graph.inputs[index][1].is_some())
         });
         let cutoff_lookup = needs_cutoff_lookup
             .then(|| crate::dsp::filter::CutoffLookup::new(sample_rate))
@@ -3643,6 +3899,24 @@ impl GraphEngine {
             }
             (ModuleKind::Filter { .. }, ParameterUpdate::FilterOutputGain(v)) => {
                 v.is_finite() && (0.0..=4.0).contains(&v)
+            }
+            (
+                ModuleKind::TransistorLadder { .. } | ModuleKind::DiodeLadder { .. },
+                ParameterUpdate::LadderCutoff(v),
+            ) => v.is_finite() && (20.0..=20_000.0).contains(&v),
+            (
+                ModuleKind::TransistorLadder { .. } | ModuleKind::DiodeLadder { .. },
+                ParameterUpdate::LadderResonance(v),
+            ) => v.is_finite() && (0.0..=1.0).contains(&v),
+            (
+                ModuleKind::TransistorLadder { .. } | ModuleKind::DiodeLadder { .. },
+                ParameterUpdate::LadderDrive(v),
+            ) => v.is_finite() && (0.0..=24.0).contains(&v),
+            (ModuleKind::Saturation { .. }, ParameterUpdate::SaturationDrive(v)) => {
+                v.is_finite() && (0.0..=24.0).contains(&v)
+            }
+            (ModuleKind::Saturation { .. }, ParameterUpdate::SaturationWet(v)) => {
+                v.is_finite() && (0.0..=1.0).contains(&v)
             }
             (ModuleKind::ControlScale { .. }, ParameterUpdate::ControlScale { scale, offset }) => {
                 scale.is_finite()
@@ -3931,6 +4205,11 @@ pub enum ParameterUpdate {
     FilterCutoff(f32),
     FilterResonance(f32),
     FilterOutputGain(f32),
+    LadderCutoff(f32),
+    LadderResonance(f32),
+    LadderDrive(f32),
+    SaturationDrive(f32),
+    SaturationWet(f32),
     ControlScale { scale: f32, offset: f32 },
     ControlMixerGain { input: u8, value: f32 },
 }
@@ -4131,6 +4410,27 @@ impl GraphInstance {
                 *output_gain = value
             }
             (
+                ModuleKind::TransistorLadder { cutoff_hz, .. }
+                | ModuleKind::DiodeLadder { cutoff_hz, .. },
+                ParameterUpdate::LadderCutoff(value),
+            ) => *cutoff_hz = value,
+            (
+                ModuleKind::TransistorLadder { resonance, .. }
+                | ModuleKind::DiodeLadder { resonance, .. },
+                ParameterUpdate::LadderResonance(value),
+            ) => *resonance = value,
+            (
+                ModuleKind::TransistorLadder { drive_db, .. }
+                | ModuleKind::DiodeLadder { drive_db, .. },
+                ParameterUpdate::LadderDrive(value),
+            ) => *drive_db = value,
+            (ModuleKind::Saturation { drive_db, .. }, ParameterUpdate::SaturationDrive(value)) => {
+                *drive_db = value
+            }
+            (ModuleKind::Saturation { wet, .. }, ParameterUpdate::SaturationWet(value)) => {
+                *wet = value
+            }
+            (
                 ModuleKind::ControlScale { scale, offset, .. },
                 ParameterUpdate::ControlScale {
                     scale: next_scale,
@@ -4152,6 +4452,47 @@ impl GraphInstance {
 #[cfg(test)]
 mod runtime_tests {
     use super::*;
+
+    #[test]
+    fn m29_ladder_references_are_stable_across_rates_and_render_partitions() {
+        for sample_rate in [44_100.0, 48_000.0, 96_000.0] {
+            for name in ["acid-wire-ii", "copper-ladder"] {
+                let graph = reference_instruments(&crate::Preset::default())
+                    .into_iter()
+                    .find(|(candidate, _)| *candidate == name)
+                    .unwrap()
+                    .1;
+                let mut engine =
+                    GraphEngine::from_graph(sample_rate, graph.compile().unwrap(), 1.0).unwrap();
+                engine.note_on(36, Some(sample_rate as u64 / 3)).unwrap();
+                let mut sample = [0.0_f32; 2];
+                for frames in [1, 64, 128, 256, 512] {
+                    engine
+                        .schedule_parameter(
+                            engine.sample_clock(),
+                            "filter",
+                            ParameterUpdate::LadderCutoff(20_000.0),
+                        )
+                        .unwrap();
+                    engine
+                        .schedule_parameter(
+                            engine.sample_clock(),
+                            "filter",
+                            ParameterUpdate::LadderResonance(1.0),
+                        )
+                        .unwrap();
+                    let mut block = vec![0.0_f32; frames * 2];
+                    engine.render(&mut block).unwrap();
+                    assert!(
+                        block.iter().all(|value| value.is_finite()),
+                        "{name} at {sample_rate} Hz"
+                    );
+                    engine.render(&mut sample).unwrap();
+                    assert!(sample.iter().all(|value| value.is_finite()));
+                }
+            }
+        }
+    }
 
     #[test]
     fn parameter_event_capacity_recycles_for_long_running_sessions() {

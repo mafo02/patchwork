@@ -106,7 +106,8 @@ The library exposes typed voice/stereo graph definitions, deterministic compilat
 | M2.7 | Time-domain effects (delay, chorus) |
 | M2.8 | Reverb and spatial processing |
 | M2.8.1 | Corrective runtime hardening |
-| M2.9 | Dynamics and tonal processing |
+| M2.9 | Ladder filters and saturation |
+| Pre-M3 consolidation | Runtime correctness, performance and verification review |
 | M3.0 | Named instrument composition |
 | M3.1 | Declarative instrument definitions |
 | M4 | Terminal workspace |
@@ -128,6 +129,7 @@ Reference instruments are delivered incrementally with musical milestones; the f
 - [M2.7 delay-line, delay, chorus and performance notes](docs/dsp/rust-m2.7.md)
 - [M2.8 reverb, diffusion, Stereo Width and performance notes](docs/dsp/rust-m2.8.md)
 - [M2.8.1 runtime correctness and performance results](docs/engineering/rust-m2.8.1.md)
+- [M2.9 ladder filters and saturation results](docs/dsp/rust-m2.9.md)
 - [All-pass diffusion](docs/dsp/diffusion.md)
 - [FDN reverb](docs/dsp/reverb.md)
 - [Stereo Width](docs/dsp/stereo-width.md)

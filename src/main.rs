@@ -327,6 +327,9 @@ fn make_engine(
             Some("delayed-vibrato" | "pulse-width-sweep") => "sid-ghost",
             Some("random-steps") => "signal-drift",
             Some("rhythmic-modulation") => "tremor",
+            Some("acid-sequence" | "resonance-sweep") => "acid-wire-ii",
+            Some("ladder-pad") => "copper-ladder",
+            Some("saturation-tour") => "velvet-circuit-driven",
             _ => instrument,
         }
     } else {
@@ -336,6 +339,12 @@ fn make_engine(
         patchwork::graph::modulation_tour_graph(&preset)
     } else if demo_name == Some("filter-tour") {
         filter_tour_graph()
+    } else if demo_name == Some("resonance-sweep") {
+        reference_instruments(&preset)
+            .into_iter()
+            .find(|(name, _)| *name == "acid-wire-ii")
+            .expect("M2.9 reference catalogue includes Acid Wire II")
+            .1
     } else if demo_name == Some("cutoff-sweep") {
         cutoff_sweep_graph(&preset, 0.8)
     } else if demo_name == Some("cutoff-sweep-resonant") {
@@ -434,7 +443,7 @@ fn schedule_demo_parameters(
             }
         }
         Some("filter-tour") => {
-            for (second, off, on) in [(2, 0, 1), (4, 1, 2), (6, 2, 3)] {
+            for (second, off, on) in [(2, 0, 1), (4, 1, 2)] {
                 engine.schedule_parameter(
                     sr as u64 * second,
                     "tour-mix",
@@ -450,6 +459,50 @@ fn schedule_demo_parameters(
                         input: on,
                         value: 1.0,
                     },
+                )?;
+            }
+        }
+        Some("resonance-sweep") => {
+            for (second, resonance) in [(0, 0.1), (2, 0.35), (4, 0.65), (6, 0.92)] {
+                engine.schedule_parameter(
+                    sr as u64 * second,
+                    "filter",
+                    ParameterUpdate::LadderResonance(resonance),
+                )?;
+            }
+        }
+        Some("acid-sequence") => {
+            for (second, cutoff, resonance) in [
+                (0, 220.0, 0.35),
+                (2, 680.0, 0.55),
+                (4, 1800.0, 0.78),
+                (6, 420.0, 0.92),
+            ] {
+                engine.schedule_parameter(
+                    sr as u64 * second,
+                    "filter",
+                    ParameterUpdate::LadderCutoff(cutoff),
+                )?;
+                engine.schedule_parameter(
+                    sr as u64 * second,
+                    "filter",
+                    ParameterUpdate::LadderResonance(resonance),
+                )?;
+            }
+        }
+        Some("saturation-tour") => {
+            for (second, drive, wet) in
+                [(0, 0.0, 0.0), (2, 6.0, 0.5), (4, 12.0, 0.8), (6, 20.0, 1.0)]
+            {
+                engine.schedule_parameter(
+                    sr as u64 * second,
+                    "voice-drive",
+                    ParameterUpdate::SaturationDrive(drive),
+                )?;
+                engine.schedule_parameter(
+                    sr as u64 * second,
+                    "voice-drive",
+                    ParameterUpdate::SaturationWet(wet),
                 )?;
             }
         }
@@ -743,7 +796,8 @@ fn demo(name: &str, sr: u32) -> Result<(Vec<NoteEvent>, f32), String> {
         }
         "resonant-lead" => [(0,57,420),(1,60,220),(2,64,360),(3,67,180),(4,69,520),(6,67,220),(7,64,460),(9,60,700)].iter().map(|(step,note,gate)|NoteEvent{sample:*step as u64*beat,note:*note,on:true,velocity:1.0,gate_frames:sr as u64**gate/1000}).collect(),
         "noise-percussion" => (0..24).filter(|step| ![3,7,11,15,19].contains(step)).map(|step|NoteEvent{sample:step as u64*sr as u64/4,note:60,on:true,velocity:1.0,gate_frames:sr as u64/12}).collect(),
-        "filter-tour" => [0,2,4,6].iter().map(|second|NoteEvent{sample:*second as u64*sr as u64,note:57,on:true,velocity:1.0,gate_frames:sr as u64*9/5}).collect(),
+        "filter-tour" | "resonance-sweep" => [0,2,4,6].iter().map(|second|NoteEvent{sample:*second as u64*sr as u64,note:57,on:true,velocity:1.0,gate_frames:sr as u64*9/5}).collect(),
+        "acid-sequence" | "saturation-tour" | "ladder-pad" => [(0,36),(1,43),(2,48),(3,43),(4,36),(5,31),(6,36),(7,43)].iter().map(|(step,note)|NoteEvent{sample:*step as u64*beat,note:*note,on:true,velocity:0.9,gate_frames:beat*3/4}).collect(),
         "cutoff-sweep" | "cutoff-sweep-resonant" => vec![NoteEvent{sample:0,note:45,on:true,velocity:1.0,gate_frames:sr as u64*7}],
         "modulation-tour" => [
             (0, 60, 3), (3, 64, 3), (6, 67, 3), (9, 72, 3), (12, 67, 3), (15, 64, 3),
@@ -829,7 +883,7 @@ fn demo(name: &str, sr: u32) -> Result<(Vec<NoteEvent>, f32), String> {
         "spatial-echoes" => [(0, 60), (2, 64), (4, 67), (6, 72), (8, 67), (10, 64)].iter().map(|(second, note)| NoteEvent { sample: *second as u64 * sr as u64, note: *note, on: true, velocity: 0.78, gate_frames: sr as u64 }).collect(),
         "stereo-width" => [48, 55, 60, 64].iter().map(|note| NoteEvent { sample: 0, note: *note, on: true, velocity: 0.68, gate_frames: sr as u64 * 9 }).collect(),
         "chorus-pad" => [48,55,60,64].iter().map(|&note|NoteEvent{sample:0,note,on:true,velocity:0.72,gate_frames:sr as u64*9}).collect(),
-        _ => return Err("demos: oscillator-tour, arpeggio, polyphony, graph-comparison, detuning, sub-oscillator, parameter-movement, filter-tour, cutoff-sweep, cutoff-sweep-resonant, bass-phrase, pad-progression, resonant-lead, noise-percussion, modulation-tour, delayed-vibrato, pulse-width-sweep, evolving-pad, random-steps, rhythmic-modulation, stereo-motion, parallel-effects, delay-tour, ping-pong, chorus-pad, echo-tails, modulated-delay, room-tour, cathedral-pad, reverb-tails, spatial-echoes, stereo-width".into()),
+        _ => return Err("demos: oscillator-tour, arpeggio, polyphony, graph-comparison, detuning, sub-oscillator, parameter-movement, filter-tour, resonance-sweep, acid-sequence, saturation-tour, ladder-pad, cutoff-sweep, cutoff-sweep-resonant, bass-phrase, pad-progression, resonant-lead, noise-percussion, modulation-tour, delayed-vibrato, pulse-width-sweep, evolving-pad, random-steps, rhythmic-modulation, stereo-motion, parallel-effects, delay-tour, ping-pong, chorus-pad, echo-tails, modulated-delay, room-tour, cathedral-pad, reverb-tails, spatial-echoes, stereo-width".into()),
     };
     Ok((
         events,
@@ -840,7 +894,8 @@ fn demo(name: &str, sr: u32) -> Result<(Vec<NoteEvent>, f32), String> {
             "pad-progression" => 11.,
             "resonant-lead" => 6.0,
             "noise-percussion" => 6.0,
-            "filter-tour" => 8.0,
+            "filter-tour" | "resonance-sweep" | "acid-sequence" | "saturation-tour"
+            | "ladder-pad" => 8.0,
             "cutoff-sweep" | "cutoff-sweep-resonant" => 8.0,
             "modulation-tour" | "random-steps" => 18.0,
             "delayed-vibrato" => 10.0,
@@ -2009,18 +2064,25 @@ mod demo_tests {
     }
 
     #[test]
-    fn m28_demos_select_valid_graphs_and_have_reproducible_material() {
+    fn reference_demos_select_valid_graphs_and_have_reproducible_material() {
         for name in [
             "room-tour",
             "cathedral-pad",
             "reverb-tails",
             "spatial-echoes",
             "stereo-width",
+            "filter-tour",
+            "resonance-sweep",
+            "acid-sequence",
+            "saturation-tour",
+            "ladder-pad",
         ] {
             let (events, seconds) = demo(name, 48_000).unwrap();
             assert!(!events.is_empty(), "{name}");
             assert!(seconds > 0.0, "{name}");
             let mut engine = make_engine(48_000, Default::default(), "baseline", 1.0, Some(name))
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+            super::schedule_demo_parameters(&mut engine, Some(name), 48_000, "baseline")
                 .unwrap_or_else(|error| panic!("{name}: {error}"));
             assert!(engine.render(&mut [0.0, 0.0]).is_ok(), "{name}");
         }

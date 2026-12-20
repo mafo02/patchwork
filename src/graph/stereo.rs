@@ -2,6 +2,7 @@
 use crate::dsp::delay::FractionalDelayLine;
 use crate::dsp::modulation::{Lfo, LfoPolarity, LfoWaveform};
 use crate::dsp::reverb::{Reverb, ReverbConfig};
+use crate::dsp::saturation::{SaturationMode, Saturator};
 use crate::dsp::stereo_width::StereoWidth;
 use std::collections::{BTreeSet, HashMap};
 
@@ -66,6 +67,12 @@ pub enum StereoModuleKind {
     },
     StereoWidth {
         width: f32,
+    },
+    Saturation {
+        mode: SaturationMode,
+        drive_db: f32,
+        output_gain_db: f32,
+        wet: f32,
     },
 }
 #[derive(Clone, Debug)]
@@ -190,6 +197,20 @@ impl StereoGraphDef {
                 {
                     return Err(format!("invalid stereo width in {}", m.id));
                 }
+                StereoModuleKind::Saturation {
+                    drive_db,
+                    output_gain_db,
+                    wet,
+                    ..
+                } if !drive_db.is_finite()
+                    || !(0.0..=24.0).contains(&drive_db)
+                    || !output_gain_db.is_finite()
+                    || !(-24.0..=12.0).contains(&output_gain_db)
+                    || !wet.is_finite()
+                    || !(0.0..=1.0).contains(&wet) =>
+                {
+                    return Err(format!("invalid stereo saturation parameters in {}", m.id));
+                }
                 _ => {}
             }
         }
@@ -257,7 +278,8 @@ impl StereoGraphDef {
                 StereoModuleKind::Delay { .. }
                 | StereoModuleKind::Chorus { .. }
                 | StereoModuleKind::Reverb { .. }
-                | StereoModuleKind::StereoWidth { .. } => {
+                | StereoModuleKind::StereoWidth { .. }
+                | StereoModuleKind::Saturation { .. } => {
                     ins[i].iter().any(|&(port, _)| port == 0) && ins[i].len() <= 2
                 }
                 StereoModuleKind::Output | StereoModuleKind::ControlScale { .. } => {
@@ -344,6 +366,7 @@ fn out_type(k: &StereoModuleKind) -> StereoPort {
         StereoModuleKind::Reverb { .. } | StereoModuleKind::StereoWidth { .. } => {
             StereoPort::Stereo
         }
+        StereoModuleKind::Saturation { .. } => StereoPort::Stereo,
     }
 }
 fn in_type(k: &StereoModuleKind, p: u8) -> Result<StereoPort, String> {
@@ -359,6 +382,7 @@ fn in_type(k: &StereoModuleKind, p: u8) -> Result<StereoPort, String> {
         StereoModuleKind::Chorus { .. } if p == 0 => Ok(StereoPort::Stereo),
         StereoModuleKind::Reverb { .. } if p == 0 => Ok(StereoPort::Stereo),
         StereoModuleKind::StereoWidth { .. } if p == 0 => Ok(StereoPort::Stereo),
+        StereoModuleKind::Saturation { .. } if p == 0 => Ok(StereoPort::Stereo),
         StereoModuleKind::StereoWidth { .. } if p == 1 => {
             Ok(StereoPort::Control(ControlUnit::Unitless))
         }
@@ -469,6 +493,10 @@ enum State {
     Lfo(Lfo),
     Reverb(Reverb),
     StereoWidth(StereoWidth),
+    Saturation {
+        left: Saturator,
+        right: Saturator,
+    },
     Delay {
         left: FractionalDelayLine,
         right: FractionalDelayLine,
@@ -496,6 +524,10 @@ impl State {
             StereoModuleKind::StereoWidth { width } => {
                 Ok(Self::StereoWidth(StereoWidth::new(*width)?))
             }
+            StereoModuleKind::Saturation { .. } => Ok(Self::Saturation {
+                left: Saturator::new(sr)?,
+                right: Saturator::new(sr)?,
+            }),
             _ => Ok(Self::Empty),
         }
     }
@@ -504,6 +536,10 @@ impl State {
             Self::Lfo(lfo) => *lfo = Lfo::default(),
             Self::Reverb(reverb) => reverb.reset(),
             Self::StereoWidth(_) => {}
+            Self::Saturation { left, right } => {
+                left.reset();
+                right.reset();
+            }
             Self::Delay { left, right } | Self::Chorus { left, right, .. } => {
                 left.reset();
                 right.reset();
@@ -670,6 +706,35 @@ impl StereoGraphInstance {
                         _ => (left, right),
                     };
                     Value::Stereo(output.0, output.1)
+                }
+                StereoModuleKind::Saturation {
+                    mode,
+                    drive_db,
+                    output_gain_db,
+                    wet,
+                } => {
+                    let (left, right) = self.stereo(i, 0);
+                    match &mut self.states[i] {
+                        State::Saturation { left: l, right: r } => Value::Stereo(
+                            l.process(
+                                left,
+                                *mode,
+                                *drive_db,
+                                *output_gain_db,
+                                *wet,
+                                self.graph.sample_rate,
+                            ),
+                            r.process(
+                                right,
+                                *mode,
+                                *drive_db,
+                                *output_gain_db,
+                                *wet,
+                                self.graph.sample_rate,
+                            ),
+                        ),
+                        _ => Value::Stereo(left, right),
+                    }
                 }
             };
             self.values[i] = match value {

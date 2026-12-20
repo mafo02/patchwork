@@ -6,7 +6,7 @@ Start the live keyboard audition with:
 cargo run --release -- audition
 ```
 
-Use `--instrument velvet-circuit-chamber`, `--preset soft-sine`, `--octave 1` or `--volume 0.7` to choose an instrument, compatible preset, starting octave or master level. Arrow-key selection includes the M2.5 instruments, M2.6 stereo instruments, the M2.7 Chorus and Delay references, and the M2.8 Velvet Circuit Chamber, Glass Tide Cathedral and Signal Drift Horizon. Their effect memory and modulation are independent per instrument instance. There is no effects editing screen.
+Use `--instrument acid-wire-ii`, `--preset soft-sine`, `--octave 1` or `--volume 0.7` to choose an instrument, compatible preset, starting octave or master level. Arrow-key selection includes Acid Wire II, Copper Ladder and Velvet Circuit Driven alongside earlier references. Their voice and instrument effects state remains independent per instance. The interactive named-control panel specified for M2.9 is not implemented in this slice; the CLI demonstrations below use scheduled parameter changes.
 
 ## Play notes
 
@@ -75,6 +75,19 @@ cargo run --release -- reverb-analysis
 ```
 
 `room-tour` replays the same short phrase in three consecutive sections, each with a separately prepared small, medium or large reverb graph. `stereo-width` replays the same sustained chord through width 0, 1 and 1.75 in consecutive sections with identical chorus settings. `cathedral-pad` changes chords every four seconds under the long room decay. `reverb-tails` gates a note briefly and then renders silence so the graph's independent tail lifecycle is audible. Reverb parameters are prepared statically; audition does not expose effect editing.
+
+## M2.9 filters and saturation
+
+```sh
+cargo run --release -- render --demo filter-tour --output filter-tour.wav
+cargo run --release -- play --demo resonance-sweep
+cargo run --release -- play --demo acid-sequence
+cargo run --release -- play --demo saturation-tour
+cargo run --release -- play --demo ladder-pad
+cargo run --release -- audition --instrument acid-wire-ii --buffer-frames 128 --diagnostics
+```
+
+`filter-tour` uses the same saw phrase and compares SVF, transistor-inspired and diode-inspired low-pass sections sequentially. `acid-sequence` automates ladder cutoff/resonance, `saturation-tour` automates voice drive and wet amount, and `ladder-pad` demonstrates Copper Ladder. The current audition supports instrument choice and the established performance controls; named cutoff/resonance/drive controls are still outstanding.
 
 ## Stereo examples
 

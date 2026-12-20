@@ -1,6 +1,6 @@
 # Architecture
 
-Status: Core-first Rust engine with typed voice and instrument stereo graphs, responsive audition and independent instrument/master lifecycles, M2.8 reverb and spatial processing, and M2.8.1 runtime contracts.
+Status: Core-first Rust engine with typed voice and instrument stereo graphs, M2.9 ladder filters and saturation, responsive audition, and independent instrument/master lifecycles.
 
 ## 1. Architectural intent
 
@@ -123,7 +123,7 @@ The modular engine is based on five conceptual abstractions:
 
 Ports distinguish audio, control and musical events.
 
-The graph catalogue has seventeen module types: NoteInput, Oscillator, ADSR, Constant, Mixer, Amplifier, Output, Noise, Multimode Filter, Control Scale, Control Mixer, LFO, Random Control, Sample and Hold, Control Multiply, Control Curve and Pitch Ratio. The compiler validates module parameters, typed ports, connection direction, required inputs, voice lifecycle and resource limits. It resolves connections into an immutable execution plan with deterministic topological ordering and rejects cycles.
+The graph catalogue has twenty module types, including transistor ladder, diode ladder and mono saturation alongside the established oscillator, envelope, TPT filter, noise and modulation modules. The compiler validates module parameters, typed ports, connection direction, required inputs, voice lifecycle and resource limits. It resolves connections into an immutable execution plan with deterministic topological ordering and rejects cycles.
 
 Each of the 32 voices owns an independent, preallocated instance of the same compiled graph, including separate oscillator, noise, filter, envelope, LFO, random and sample-and-hold state. Execution is sample-by-sample in topological order, with module values stored in per-instance arrays. Module parameters can be updated at sample timestamps without rebuilding the graph. Note events target each voice's lifecycle ADSR; additional envelopes receive note events through their connections. Baseline presets and all reference instruments use this executor. LFO phase uses the engine sample clock with retrigger, per-voice continuous or deterministic randomized policies; no modulation state is shared between voices.
 
@@ -139,11 +139,13 @@ An `InstrumentDefinition` holds a stable catalogue identifier, one mono `GraphDe
 
 Each sample frame sums the calibrated mono voices and duplicates the sum to left and right. One stereo effects graph then processes that stereo frame. It has independent state and ticks once per output frame even when all voices are idle; shared LFOs are free-running from phase zero on preparation/reset. The compiler resolves typed stereo and control connections before rendering, supports deterministic serial and parallel paths, and rejects fan-in without a mixer, type/unit mismatches, invalid modules, cycles and graph limits beyond 64 modules or 128 edges.
 
-The graph includes stereo gain, center-unity balance, mixer, Delay and Chorus modules. Delay uses one preallocated circular line per channel, supports independent or cross-channel feedback up to 0.95 and optional bipolar time modulation. Chorus uses two independently stored lines and a shared per-instance LFO with a configurable phase offset. Both use linear fractional interpolation and tick once per sample even when voices are idle. Aggregate delay storage is validated against 16 MiB per graph before runtime allocation. Resets invalidate history in O(1), so callback panic does not clear large arrays. Balance uses the linear law `L' = L * (1 - max(p, 0))`, `R' = R * (1 + min(p, 0))`; center preserves both channels at unity, while endpoints mute the opposite channel. Shared controls use the sample-clock LFO and explicit bipolar/unitless units.
+The graph includes stereo gain, center-unity balance, mixer, Delay, Chorus and stereo Saturation modules. Delay uses one preallocated circular line per channel, supports independent or cross-channel feedback up to 0.95 and optional bipolar time modulation. Chorus uses two independently stored lines and a shared per-instance LFO with a configurable phase offset. Both use linear fractional interpolation and tick once per sample even when voices are idle. Saturation has independent processor and DC-blocker state per channel. Aggregate delay storage is validated against 16 MiB per graph before runtime allocation. Resets invalidate history in O(1), so callback panic does not clear large arrays. Balance uses the linear law `L' = L * (1 - max(p, 0))`, `R' = R * (1 + min(p, 0))`; center preserves both channels at unity, while endpoints mute the opposite channel. Shared controls use the sample-clock LFO and explicit bipolar/unitless units.
 
 Instrument output is a pre-master stereo signal. `MasterOutput` applies smoothed user volume once, measures actual channel samples, replaces non-finite results and enforces the final ±0.95 ceiling. In audition, the old/new instrument pre-master outputs are crossfaded before this one master stage. The compatibility `Engine::render` API uses the same master processor for standalone/offline output. Hard panic clears instrument effects state after fade; ordinary note release continues to render the instrument graph through silence. Delay/chorus buffers belong to each instrument instance, are independent of voice count and appear in runtime/audition-bank estimates. A prepared effect graph rejects an engine sample rate different from its compile rate.
 
 M2.8 adds typed `Reverb` and `StereoWidth` nodes to this same graph. Each Reverb instance prepares four input all-pass stages, eight FDN delay lines, two early-reflection histories and optional stereo pre-delay lines. An orthogonally normalized 8-point Hadamard transform couples the feedback lines; per-line RT60 coefficients and one-pole damping are precomputed. The node advances once per instrument frame, including after voices become idle. Delay-line storage from Delay, Chorus, diffusion, reflections, pre-delay and FDN shares the existing 16 MiB graph cap. Panic invalidates histories in constant work per line and zeros damping state. Stereo Width is a stateless mid/side transform and can receive an optional Unitless control. Details and characterization are in [M2.8 DSP results](dsp/rust-m2.8.md).
+
+M2.9 adds four-stage transistor-inspired and three-stage diode-inspired ladder nodes to the mono voice graph, plus reusable mono and stereo Saturation nodes. The ladders accept typed dynamic cutoff and normalized resonance controls; unmodulated parameter changes use the existing 5 ms smoothing contract. Mono instances belong to voices. Stereo saturation runs after voice summation and belongs to the instrument effects lifecycle. The three reference graphs are Acid Wire II, Copper Ladder and Velvet Circuit Driven. The existing SVF remains available. The filter/saturation design and current acceptance gaps are recorded in [M2.9 DSP results](dsp/rust-m2.9.md).
 
 ### Composition principles
 
@@ -290,7 +292,8 @@ The terminal workspace must reuse the musical definitions and engine established
 - M2.6: Instrument-level stereo effects architecture.
 - M2.7: Time-domain effects (fractional delay, stereo delay and chorus).
 - M2.8: Reverb and spatial processing.
-- M2.9: Dynamics and tonal processing.
+- M2.9: Ladder filters and saturation.
+- Before M3: Runtime correctness, performance and verification consolidation.
 - M3.0: Named instrument composition.
 - M3.1: Declarative instrument definitions.
 - Later M3.x, if needed: Internal sequencers and further compound musical systems.

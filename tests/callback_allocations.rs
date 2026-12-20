@@ -64,6 +64,55 @@ fn end_measurement() -> (usize, usize) {
 
 #[test]
 fn callback_reachable_runtime_paths_do_not_allocate_or_deallocate() {
+    // Ladder and saturation parameter automation exercises the new mono DSP
+    // paths in active voices while the global allocator is being counted.
+    for (name, graph) in reference_instruments(&Preset::default())
+        .into_iter()
+        .filter(|(name, _)| {
+            matches!(
+                *name,
+                "acid-wire-ii" | "copper-ladder" | "velvet-circuit-driven"
+            )
+        })
+    {
+        let mut engine = Engine::from_graph(48_000.0, graph.compile().unwrap(), 1.0).unwrap();
+        engine.note_on_velocity(48, 1.0, None).unwrap();
+        let module = if name == "velvet-circuit-driven" {
+            "voice-drive"
+        } else {
+            "filter"
+        };
+        let mut frame = [0.0_f32; 2];
+        begin_measurement();
+        for event in 0..10_000 {
+            let value = (event % 101) as f32 / 100.0;
+            if name == "velvet-circuit-driven" {
+                engine
+                    .schedule_parameter(
+                        engine.sample_clock(),
+                        module,
+                        ParameterUpdate::SaturationDrive(value * 24.0),
+                    )
+                    .unwrap();
+            } else {
+                engine
+                    .schedule_parameter(
+                        engine.sample_clock(),
+                        module,
+                        ParameterUpdate::LadderResonance(value),
+                    )
+                    .unwrap();
+            }
+            engine.render(&mut frame).unwrap();
+        }
+        let (allocations, deallocations) = end_measurement();
+        assert_eq!(allocations, 0, "{name} allocated during automation/render");
+        assert_eq!(
+            deallocations, 0,
+            "{name} deallocated during automation/render"
+        );
+    }
+
     let prepared = reference_instruments(&Preset::default())
         .into_iter()
         .find(|(name, _)| *name == "deep-current")

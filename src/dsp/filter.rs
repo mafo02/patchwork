@@ -38,7 +38,7 @@ impl CutoffLookup {
         self.tangent.len() * std::mem::size_of::<f32>()
     }
 
-    fn tangent(&self, cutoff_hz: f32) -> f32 {
+    pub(crate) fn tangent(&self, cutoff_hz: f32) -> f32 {
         let position = ((cutoff_hz.clamp(20.0, self.maximum_hz) - 20.0) / self.step_hz)
             .clamp(0.0, (self.tangent.len() - 1) as f32);
         let index = (position as usize).min(self.tangent.len() - 2);
